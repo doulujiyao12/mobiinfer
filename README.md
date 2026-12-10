@@ -1,64 +1,24 @@
-
 <!--
   ╔══════════════════════════════════════════════════════════════════════════════╗
   ║                    🔔  This Repository is Archived                          ║
   ╚══════════════════════════════════════════════════════════════════════════════╝
 -->
-<p align="right">
-  [🇬🇧 English](README.md) | [🇨🇳 中文](README_CN.md)
+
+# Mobiinfer
+
+<p align="left">
+  <a href="README.md">English</a> | <a href="README_CN.md">中文</a>
 </p>
 
-<h1 align="center">
-  <br>
-  <img src="https://raw.githubusercontent.com/IPADS-SAI/Mobiinfer-Android/main/assets/logo.png" alt="Mobiinfer Logo" width="200"/>
-  <br>
-  Mobiinfer
-  <br>
-</h1>
+**Cross-Platform On-Device Multi-Modal LLM Inference Engine**
 
-<p align="center">
-  <b>Cross-Platform On-Device Multi-Modal LLM Inference Engine</b>
-  <br>
-  <sub>Archived — code has moved to dedicated platform repositories</sub>
+> ⚠️ **This repository is archived. Code has moved to dedicated platform repositories.**
+
+<p align="left">
+  <a href="https://github.com/IPADS-SAI/Mobiinfer-Android"><img src="https://img.shields.io/badge/Android-3DDC84?style=flat-square&logo=android" alt="Android"></a>
+  <a href="https://github.com/IPADS-SAI/Mobiinfer-HarmonyOS"><img src="https://img.shields.io/badge/HarmonyOS-0078D7?style=flat-square&logo=huawei" alt="HarmonyOS"></a>
+  <img src="https://img.shields.io/badge/Status-Archived-lightgrey?style=flat-square" alt="Archived">
 </p>
-
-<br>
-
-<p align="center">
-  <img src="https://img.shields.io/badge/Status-Archived-lightgrey?style=for-the-badge" alt="Archived">
-  <a href="https://github.com/IPADS-SAI/Mobiinfer-Android">
-    <img src="https://img.shields.io/badge/New-Android-3DDC84?style=for-the-badge" alt="Mobiinfer Android">
-  </a>
-  <a href="https://github.com/IPADS-SAI/Mobiinfer-HarmonyOS">
-    <img src="https://img.shields.io/badge/New-HarmonyOS-0078D7?style=for-the-badge" alt="Mobiinfer HarmonyOS">
-  </a>
-</p>
-
----
-
-<div align="center">
-  <h2>
-    <span style="color: #e74c3c;">⚠️ This Repository is Archived ⚠️</span>
-  </h2>
-  <h3>Code has moved to:</h3>
-  <br>
-  <table align="center" border="0" cellpadding="14" style="border-collapse: separate; border-spacing: 20px;">
-    <tr>
-      <td align="center" style="border: 2px solid #3DDC84; border-radius: 12px; padding: 20px;">
-        <a href="https://github.com/IPADS-SAI/Mobiinfer-Android">
-          <img src="https://img.shields.io/badge/Android-3DDC84?style=for-the-badge&logo=android&logoColor=white" alt="Android"><br>
-          <b>Mobiinfer-Android</b>
-        </a>
-      </td>
-      <td align="center" style="border: 2px solid #0078D7; border-radius: 12px; padding: 20px;">
-        <a href="https://github.com/IPADS-SAI/Mobiinfer-HarmonyOS">
-          <img src="https://img.shields.io/badge/HarmonyOS-0078D7?style=for-the-badge&logo=huawei&logoColor=white" alt="HarmonyOS"><br>
-          <b>Mobiinfer-HarmonyOS</b>
-        </a>
-      </td>
-    </tr>
-  </table>
-</div>
 
 ---
 
@@ -81,14 +41,7 @@ This archived repository preserves the early co-development history of the proje
 
 ---
 
-<br>
-<hr>
-
 <p align="center">
-  <b>More Information</b><br>
-  <a href="https://github.com/IPADS-SAI">IPADS-SAI · Shanghai Jiao Tong University</a>
-</p>
-
-<p align="center">
+  <a href="https://github.com/IPADS-SAI">IPADS-SAI · Shanghai Jiao Tong University</a><br>
   <sub>Copyright © IPADS-SAI | <a href="LICENSE.txt">Apache License 2.0</a></sub>
 </p>
