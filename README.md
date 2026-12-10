@@ -1,8 +1,8 @@
-<p align="center">
-  <a href="README.md">English</a> | <a href="README_CN.md">中文</a>
-</p>
-
 <h1 align="center">Mobiinfer</h1>
+
+<p align="center">
+  <span style="text-decoration:underline">English</span> | <a href="README_CN.md">中文</a>
+</p>
 
 <p align="center">
   <strong>Cross-Platform On-Device Multi-Modal LLM Inference Engine</strong>

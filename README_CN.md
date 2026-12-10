@@ -1,8 +1,8 @@
-<p align="center">
-  <a href="README.md">English</a> | <a href="README_CN.md">中文</a>
-</p>
-
 <h1 align="center">Mobiinfer</h1>
+
+<p align="center">
+  <a href="README.md">English</a> | <span style="text-decoration:underline">中文</span>
+</p>
 
 <p align="center">
   <strong>跨平台端侧多模态大模型推理引擎</strong>
