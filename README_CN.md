@@ -1,23 +1,34 @@
-<!--
-  ╔══════════════════════════════════════════════════════════════════════════════╗
-  ║                    🔔  此仓库已归档                                         ║
-  ╚══════════════════════════════════════════════════════════════════════════════╝
--->
-
-# Mobiinfer
-
-<p align="left">
+<p align="center">
   <a href="README.md">English</a> | <a href="README_CN.md">中文</a>
 </p>
 
-**跨平台端侧多模态大模型推理引擎**
+<h1 align="center">Mobiinfer</h1>
 
-> ⚠️ **此仓库已归档，代码已迁移至独立平台仓库。**
+<p align="center">
+  <strong>跨平台端侧多模态大模型推理引擎</strong>
+</p>
 
-<p align="left">
-  <a href="https://github.com/IPADS-SAI/Mobiinfer-Android"><img src="https://img.shields.io/badge/Android-3DDC84?style=flat-square&logo=android" alt="Android"></a>
-  <a href="https://github.com/IPADS-SAI/Mobiinfer-HarmonyOS"><img src="https://img.shields.io/badge/HarmonyOS-0078D7?style=flat-square&logo=huawei" alt="HarmonyOS"></a>
-  <img src="https://img.shields.io/badge/Status-Archived-lightgrey?style=flat-square" alt="已归档">
+<p align="center">
+  <img src="https://img.shields.io/badge/Status-Archived-lightgrey?style=for-the-badge" alt="已归档">
+</p>
+
+<br>
+
+<p align="center">
+  <b><span style="color: #e74c3c; font-size: 1.2em;">⚠️ 此仓库已归档，不再进行主动开发。</span></b><br>
+  代码已迁移至下方独立平台仓库。
+</p>
+
+<br>
+
+<p align="center">
+  <a href="https://github.com/IPADS-SAI/Mobiinfer-Android">
+    <img src="https://img.shields.io/badge/Mobiinfer--Android-3DDC84?style=for-the-badge&logo=android&logoColor=white" alt="Mobiinfer-Android">
+  </a>
+  &nbsp;&nbsp;
+  <a href="https://github.com/IPADS-SAI/Mobiinfer-HarmonyOS">
+    <img src="https://img.shields.io/badge/Mobiinfer--HarmonyOS-0078D7?style=for-the-badge&logo=huawei&logoColor=white" alt="Mobiinfer-HarmonyOS">
+  </a>
 </p>
 
 ---

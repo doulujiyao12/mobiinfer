@@ -1,23 +1,34 @@
-<!--
-  ╔══════════════════════════════════════════════════════════════════════════════╗
-  ║                    🔔  This Repository is Archived                          ║
-  ╚══════════════════════════════════════════════════════════════════════════════╝
--->
-
-# Mobiinfer
-
-<p align="left">
+<p align="center">
   <a href="README.md">English</a> | <a href="README_CN.md">中文</a>
 </p>
 
-**Cross-Platform On-Device Multi-Modal LLM Inference Engine**
+<h1 align="center">Mobiinfer</h1>
 
-> ⚠️ **This repository is archived. Code has moved to dedicated platform repositories.**
+<p align="center">
+  <strong>Cross-Platform On-Device Multi-Modal LLM Inference Engine</strong>
+</p>
 
-<p align="left">
-  <a href="https://github.com/IPADS-SAI/Mobiinfer-Android"><img src="https://img.shields.io/badge/Android-3DDC84?style=flat-square&logo=android" alt="Android"></a>
-  <a href="https://github.com/IPADS-SAI/Mobiinfer-HarmonyOS"><img src="https://img.shields.io/badge/HarmonyOS-0078D7?style=flat-square&logo=huawei" alt="HarmonyOS"></a>
-  <img src="https://img.shields.io/badge/Status-Archived-lightgrey?style=flat-square" alt="Archived">
+<p align="center">
+  <img src="https://img.shields.io/badge/Status-Archived-lightgrey?style=for-the-badge" alt="Archived">
+</p>
+
+<br>
+
+<p align="center">
+  <b><span style="color: #e74c3c; font-size: 1.2em;">⚠️ This repository is archived and no longer actively maintained.</span></b><br>
+  Code has moved to the dedicated platform repositories below.
+</p>
+
+<br>
+
+<p align="center">
+  <a href="https://github.com/IPADS-SAI/Mobiinfer-Android">
+    <img src="https://img.shields.io/badge/Mobiinfer--Android-3DDC84?style=for-the-badge&logo=android&logoColor=white" alt="Mobiinfer-Android">
+  </a>
+  &nbsp;&nbsp;
+  <a href="https://github.com/IPADS-SAI/Mobiinfer-HarmonyOS">
+    <img src="https://img.shields.io/badge/Mobiinfer--HarmonyOS-0078D7?style=for-the-badge&logo=huawei&logoColor=white" alt="Mobiinfer-HarmonyOS">
+  </a>
 </p>
 
 ---
