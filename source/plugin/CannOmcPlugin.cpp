@@ -665,16 +665,37 @@ public:
             const size_t elemBytes = cannDataTypeBytes(mStateDtype);
             for (size_t i = 0; i < mStates.size(); ++i) {
                 auto& st               = mStates[i];
-                uint8_t* dstBase       = static_cast<uint8_t*>(st.data->ptr);
-                const uint8_t* srcBase = static_cast<const uint8_t*>(st.update[mActiveGear]->ptr);
-                const size_t copyBytes = static_cast<size_t>(addTokens) * static_cast<size_t>(st.inside) * elemBytes;
-                for (int y = 0; y < st.outside; ++y) {
-                    const size_t dstOff = (static_cast<size_t>(y) * static_cast<size_t>(mStateMaxSize) +
-                                           static_cast<size_t>(mStateCurrent)) *
-                                          static_cast<size_t>(st.inside) * elemBytes;
-                    const size_t srcOff = static_cast<size_t>(y) * static_cast<size_t>(gearSeq) *
-                                          static_cast<size_t>(st.inside) * elemBytes;
-                    ::memcpy(dstBase + dstOff, srcBase + srcOff, copyBytes);
+                const size_t totalDeltaElems =
+                    static_cast<size_t>(st.outside) * static_cast<size_t>(gearSeq) * static_cast<size_t>(st.inside);
+                const bool deltaIsFp32ToFp16 =
+                    (mStateDtype == CannDataType::FP16 &&
+                     st.update[mActiveGear]->bytes == totalDeltaElems * sizeof(float));
+                const size_t copyElems = static_cast<size_t>(addTokens) * static_cast<size_t>(st.inside);
+                if (deltaIsFp32ToFp16) {
+                    uint16_t* dstBase    = static_cast<uint16_t*>(st.data->ptr);
+                    const float* srcBase = static_cast<const float*>(st.update[mActiveGear]->ptr);
+                    for (int y = 0; y < st.outside; ++y) {
+                        const size_t dstOff = (static_cast<size_t>(y) * static_cast<size_t>(mStateMaxSize) +
+                                               static_cast<size_t>(mStateCurrent)) *
+                                              static_cast<size_t>(st.inside);
+                        const size_t srcOff =
+                            static_cast<size_t>(y) * static_cast<size_t>(gearSeq) * static_cast<size_t>(st.inside);
+                        for (size_t e = 0; e < copyElems; ++e) {
+                            dstBase[dstOff + e] = float32ToFp16(srcBase[srcOff + e]);
+                        }
+                    }
+                } else {
+                    uint8_t* dstBase       = static_cast<uint8_t*>(st.data->ptr);
+                    const uint8_t* srcBase = static_cast<const uint8_t*>(st.update[mActiveGear]->ptr);
+                    const size_t copyBytes = copyElems * elemBytes;
+                    for (int y = 0; y < st.outside; ++y) {
+                        const size_t dstOff = (static_cast<size_t>(y) * static_cast<size_t>(mStateMaxSize) +
+                                               static_cast<size_t>(mStateCurrent)) *
+                                              static_cast<size_t>(st.inside) * elemBytes;
+                        const size_t srcOff = static_cast<size_t>(y) * static_cast<size_t>(gearSeq) *
+                                              static_cast<size_t>(st.inside) * elemBytes;
+                        ::memcpy(dstBase + dstOff, srcBase + srcOff, copyBytes);
+                    }
                 }
             }
             mStateCurrent += addTokens;
