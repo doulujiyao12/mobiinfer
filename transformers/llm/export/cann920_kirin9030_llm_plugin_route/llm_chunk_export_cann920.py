@@ -292,11 +292,27 @@ class StateDeltaDecoderLayer(nn.Module):
 
 
 class Qwen3StateDeltaChunk(nn.Module):
-    def __init__(self, hf_layers, text_cfg, start_layer: int, end_layer: int, prepare_export: bool = False):
+    def __init__(
+        self,
+        hf_layers,
+        text_cfg,
+        start_layer: int,
+        end_layer: int,
+        prepare_export: bool = False,
+        deepstack_layer_indices=None,
+    ):
         super().__init__()
         self.start_layer = start_layer
         self.end_layer = end_layer
         self.num_layers = end_layer - start_layer
+        self.deepstack_local_indices = [
+            g - start_layer
+            for g in (deepstack_layer_indices or [])
+            if start_layer <= g < end_layer
+        ]
+        self.deepstack_pos_map = {
+            local_idx: pos for pos, local_idx in enumerate(self.deepstack_local_indices)
+        }
         self.layers = nn.ModuleList(
             [
                 StateDeltaDecoderLayer(hf_layers[i], text_cfg, prepare_export=prepare_export)
@@ -304,7 +320,11 @@ class Qwen3StateDeltaChunk(nn.Module):
             ]
         )
 
-    def forward(self, hidden_states, rotary_cos, rotary_sin, local_mask, past_kv_mask, *past_kvs):
+    def forward(self, hidden_states, rotary_cos, rotary_sin, local_mask, *rest):
+        num_ds = len(self.deepstack_local_indices)
+        deepstacks = rest[:num_ds]
+        past_kv_mask = rest[num_ds]
+        past_kvs = rest[num_ds + 1 :]
         new_ks = []
         new_vs = []
         h = hidden_states
@@ -312,6 +332,8 @@ class Qwen3StateDeltaChunk(nn.Module):
             past_k = past_kvs[2 * idx]
             past_v = past_kvs[2 * idx + 1]
             h, nk, nv = layer(h, rotary_cos, rotary_sin, local_mask, past_kv_mask, past_k, past_v)
+            if idx in self.deepstack_pos_map:
+                h = h + deepstacks[self.deepstack_pos_map[idx]]
             new_ks.append(nk)
             new_vs.append(nv)
         outputs = [h]
@@ -355,6 +377,7 @@ def build_real_calibration_samples(
     max_ctx: int,
     prefill_len: int,
     num_prompts: int = 4,
+    deepstack_layer_indices=None,
 ):
     """Run real text prompts through HF Qwen3-VL text backbone to collect realistic
     Prefill (q_len=prefill_len) + Decode (q_len=1) calibration inputs for [start_layer, end_layer)."""
@@ -407,6 +430,17 @@ def build_real_calibration_samples(
                 empty_kvs.append(torch.zeros((1, kv_heads, max_ctx, head_dim), dtype=torch.float32))
                 empty_kvs.append(torch.zeros((1, kv_heads, max_ctx, head_dim), dtype=torch.float32))
 
+            num_ds_local = len([
+                g for g in (deepstack_layer_indices or []) if start_layer <= g < end_layer
+            ])
+            pre_ds = []
+            for di in range(num_ds_local):
+                if p_idx % 2 == 1:
+                    gen = torch.Generator().manual_seed(1000 + p_idx * 10 + di)
+                    pre_ds.append(torch.randn((1, prefill_len, int(text_cfg.hidden_size)), generator=gen, dtype=torch.float32) * 0.15)
+                else:
+                    pre_ds.append(torch.zeros((1, prefill_len, int(text_cfg.hidden_size)), dtype=torch.float32))
+
             samples.append(
                 {
                     "tag": f"prompt{p_idx}_prefill{prefill_len}",
@@ -415,14 +449,22 @@ def build_real_calibration_samples(
                     "rotary_cos": cos_4d.clone(),
                     "rotary_sin": sin_4d.clone(),
                     "local_mask": local_mask.clone(),
+                    "deepstacks": pre_ds,
                     "past_kv_mask": past_kv_mask_0.clone(),
                     "past_kvs": empty_kvs,
                 }
             )
 
             # Also produce 1 authentic Decode (q_len=1) sample with populated KV cache!
-            chunk_ref = Qwen3StateDeltaChunk(lm.layers, text_cfg, start_layer, end_layer, prepare_export=False)
-            out_prefill = chunk_ref(h, cos_4d, sin_4d, local_mask, past_kv_mask_0, *empty_kvs)
+            chunk_ref = Qwen3StateDeltaChunk(
+                lm.layers,
+                text_cfg,
+                start_layer,
+                end_layer,
+                prepare_export=False,
+                deepstack_layer_indices=deepstack_layer_indices,
+            )
+            out_prefill = chunk_ref(h, cos_4d, sin_4d, local_mask, *pre_ds, past_kv_mask_0, *empty_kvs)
             populated_kvs = []
             for li in range(num_layers):
                 pk = torch.zeros((1, kv_heads, max_ctx, head_dim), dtype=torch.float32)
@@ -452,6 +494,10 @@ def build_real_calibration_samples(
                     dec_h, dec_cos_4d, dec_sin_4d, dec_local_mask, dec_past_mask, *prefix_pop_kvs
                 )[0]
 
+            dec_ds = [
+                torch.zeros((1, 1, int(text_cfg.hidden_size)), dtype=torch.float32)
+                for _ in range(num_ds_local)
+            ]
             samples.append(
                 {
                     "tag": f"prompt{p_idx}_decode1_ctx{prefill_len}",
@@ -460,6 +506,7 @@ def build_real_calibration_samples(
                     "rotary_cos": dec_cos_4d.clone(),
                     "rotary_sin": dec_sin_4d.clone(),
                     "local_mask": dec_local_mask.clone(),
+                    "deepstacks": dec_ds,
                     "past_kv_mask": dec_past_mask.clone(),
                     "past_kvs": populated_kvs,
                 }
@@ -467,7 +514,14 @@ def build_real_calibration_samples(
     return samples
 
 
-def verify_parity_against_hf(hf_model, start_layer: int, end_layer: int, max_ctx: int, prefill_len: int):
+def verify_parity_against_hf(
+    hf_model,
+    start_layer: int,
+    end_layer: int,
+    max_ctx: int,
+    prefill_len: int,
+    deepstack_layer_indices=None,
+):
     """Numerically verify Qwen3StateDeltaChunk (export mode) vs official HF layers
     for BOTH Prefill (q_len=prefill_len) and Decode (q_len=1 with updated static KV)."""
     from transformers.cache_utils import DynamicCache
@@ -478,12 +532,29 @@ def verify_parity_against_hf(hf_model, start_layer: int, end_layer: int, max_ctx
     kv_heads = int(text_cfg.num_key_value_heads)
     head_dim = int(text_cfg.head_dim)
 
-    chunk = Qwen3StateDeltaChunk(lm.layers, text_cfg, start_layer, end_layer, prepare_export=True)
+    chunk = Qwen3StateDeltaChunk(
+        lm.layers,
+        text_cfg,
+        start_layer,
+        end_layer,
+        prepare_export=True,
+        deepstack_layer_indices=deepstack_layer_indices,
+    )
     chunk.eval()
+    ds_local = chunk.deepstack_local_indices
+    ds_pos_map = chunk.deepstack_pos_map
 
     torch.manual_seed(42)
     h_prefill = torch.randn((1, prefill_len, int(text_cfg.hidden_size)), dtype=torch.float32) * 0.2
     h_decode = torch.randn((1, 1, int(text_cfg.hidden_size)), dtype=torch.float32) * 0.2
+    ds_pre = [
+        torch.randn((1, prefill_len, int(text_cfg.hidden_size)), dtype=torch.float32) * 0.1
+        for _ in ds_local
+    ]
+    ds_dec = [
+        torch.zeros((1, 1, int(text_cfg.hidden_size)), dtype=torch.float32)
+        for _ in ds_local
+    ]
 
     pos_pre = torch.arange(0, prefill_len, dtype=torch.long).view(1, 1, prefill_len).expand(3, 1, prefill_len)
     pos_dec = torch.tensor([[[prefill_len]]], dtype=torch.long).expand(3, 1, 1)
@@ -496,7 +567,6 @@ def verify_parity_against_hf(hf_model, start_layer: int, end_layer: int, max_ctx
         orig_attn_impl = getattr(text_cfg, "_attn_implementation", None)
         text_cfg._attn_implementation = "eager"
         hf_cache = DynamicCache()
-        # Pre-populate dummy layers < start_layer so layer_idx aligns cleanly
         hf_h_pre = h_prefill.clone()
         hf_causal_mask = make_causal_local_mask(prefill_len)
         for li in range(start_layer, end_layer):
@@ -508,6 +578,9 @@ def verify_parity_against_hf(hf_model, start_layer: int, end_layer: int, max_ctx
                 past_key_values=hf_cache,
                 use_cache=True,
             )
+            local_li = li - start_layer
+            if local_li in ds_pos_map:
+                hf_h_pre = hf_h_pre + ds_pre[ds_pos_map[local_li]]
 
         hf_h_dec = h_decode.clone()
         hf_dec_mask = torch.zeros((1, 1, 1, prefill_len + 1), dtype=torch.float32)
@@ -520,6 +593,9 @@ def verify_parity_against_hf(hf_model, start_layer: int, end_layer: int, max_ctx
                 past_key_values=hf_cache,
                 use_cache=True,
             )
+            local_li = li - start_layer
+            if local_li in ds_pos_map:
+                hf_h_dec = hf_h_dec + ds_dec[ds_pos_map[local_li]]
         if orig_attn_impl is not None:
             text_cfg._attn_implementation = orig_attn_impl
 
@@ -534,6 +610,7 @@ def verify_parity_against_hf(hf_model, start_layer: int, end_layer: int, max_ctx
             cos_pre.unsqueeze(1),
             sin_pre.unsqueeze(1),
             make_causal_local_mask(prefill_len),
+            *ds_pre,
             make_past_kv_mask(0, max_ctx),
             *past_kvs,
         )
@@ -548,6 +625,7 @@ def verify_parity_against_hf(hf_model, start_layer: int, end_layer: int, max_ctx
             cos_dec.unsqueeze(1),
             sin_dec.unsqueeze(1),
             make_causal_local_mask(1),
+            *ds_dec,
             make_past_kv_mask(prefill_len, max_ctx),
             *past_kvs,
         )
@@ -796,11 +874,14 @@ def build_route_and_plugin_metadata(
     max_ctx: int,
     gears: list[int],
     quant_mode: str,
+    deepstack_local_indices=None,
 ):
     num_layers = end_layer - start_layer
     hidden = int(text_cfg.hidden_size)
     kv_heads = int(text_cfg.num_key_value_heads)
     head_dim = int(text_cfg.head_dim)
+    ds_local = list(deepstack_local_indices or [])
+    num_ds = len(ds_local)
 
     # Build OMG/ATC --input_shape & --dynamic_dims strings
     input_shape_parts = [
@@ -808,8 +889,13 @@ def build_route_and_plugin_metadata(
         f"rotary_cos:1,1,-1,{head_dim}",
         f"rotary_sin:1,1,-1,{head_dim}",
         f"local_mask:1,1,-1,-1",
-        f"past_kv_mask:1,1,1,{max_ctx}",
     ]
+    external_inputs = ["hidden_states", "rotary_cos", "rotary_sin", "local_mask"]
+    for di in range(num_ds):
+        input_shape_parts.append(f"deepstack_{di}:1,-1,{hidden}")
+        external_inputs.append(f"deepstack_{di}")
+    input_shape_parts.append(f"past_kv_mask:1,1,1,{max_ctx}")
+
     input_type_parts = ["past_kv_mask:FP16"]
     output_type_parts = []
 
@@ -821,14 +907,12 @@ def build_route_and_plugin_metadata(
         output_type_parts.append(f"new_k_{li}:FP16")
         output_type_parts.append(f"new_v_{li}:FP16")
 
-    # 5 dynamic dims per gear: hidden_states(-1), rotary_cos(-1), rotary_sin(-1), local_mask(-1,-1)
-    dynamic_dims_str = ";".join(f"{g},{g},{g},{g},{g}" for g in gears)
+    # 5 + num_ds dynamic dims per gear
+    num_dyn = 5 + num_ds
+    dynamic_dims_str = ";".join(",".join([str(g)] * num_dyn) for g in gears)
 
     # Also build exact MNN OpType_Plugin("CANN") metadata matching QNNBackend / CannOmcPlugin
-    external_inputs = ["hidden_states", "rotary_cos", "rotary_sin", "local_mask"]
     external_outputs = ["hidden_states_out"]
-    state_inputs = [f"past_k_{li}" for li in range(num_layers)] + [f"past_v_{li}" for li in range(num_layers)]
-    # Keep interleaved order matching ONNX input order!
     state_inputs_interleaved = []
     state_outputs_interleaved = []
     state_shapes = []
@@ -842,6 +926,8 @@ def build_route_and_plugin_metadata(
     gear_outputs = {}
     for gi, g in enumerate(gears):
         all_input_shape.extend([1, g, hidden, 1, 1, g, head_dim, 1, 1, g, head_dim, 1, 1, g, g])
+        for _ in range(num_ds):
+            all_input_shape.extend([1, g, hidden])
         gear_outputs[f"o_{gi}_0"] = {
             "dims": [1, g, hidden],
             "dtype": "FP32",
@@ -854,6 +940,7 @@ def build_route_and_plugin_metadata(
         "start_layer": start_layer,
         "end_layer": end_layer,
         "num_layers": num_layers,
+        "deepstack_local_indices": ds_local,
         "max_ctx": max_ctx,
         "gears": gears,
         "input_shape": ";".join(input_shape_parts),
@@ -868,6 +955,9 @@ def build_route_and_plugin_metadata(
         "omc_filename": f"llm_chunk_{start_layer}_{end_layer}_{quant_mode}.omc",
         "external_weight_filename": f"llm_chunk_{start_layer}_{end_layer}_{quant_mode}.omc.external",
         "seq_len": gears,
+        "start_layer": start_layer,
+        "end_layer": end_layer,
+        "deepstack_local_indices": ds_local,
         "inputs": external_inputs,
         "outputs": external_outputs,
         "allInputShape": all_input_shape,
@@ -905,9 +995,19 @@ def main():
     parser.add_argument("--gears", default="1,64", help="Comma-separated q_len gears, e.g. 1,64")
     parser.add_argument("--quant_mode", choices=["w8a8", "w8a16", "fp16"], default="w8a8")
     parser.add_argument("--num_prompts", type=int, default=4)
+    parser.add_argument("--with_deepstack", action="store_true",
+                        help="Inject Qwen3-VL DeepStack visual embeddings after layers 0,1,2 (when inside [start,end))")
+    parser.add_argument("--deepstack_layers", default="0,1,2",
+                        help="Comma-separated global decoder layer indices receiving deepstack_0..K (default: 0,1,2)")
     parser.add_argument("--skip_parity", action="store_true")
     parser.add_argument("--no_onnxsim", action="store_true")
     args = parser.parse_args()
+
+    deepstack_layer_indices = []
+    if args.with_deepstack:
+        deepstack_layer_indices = [
+            int(x.strip()) for x in args.deepstack_layers.split(",") if x.strip()
+        ]
 
     gears = [int(x.strip()) for x in args.gears.split(",") if x.strip()]
     if len(gears) < 1:
@@ -926,14 +1026,26 @@ def main():
     text_cfg = hf_model.config.text_config
 
     if not args.skip_parity:
-        verify_parity_against_hf(hf_model, args.start_layer, args.end_layer, args.max_ctx, prefill_len=max(gears))
+        verify_parity_against_hf(
+            hf_model,
+            args.start_layer,
+            args.end_layer,
+            args.max_ctx,
+            prefill_len=max(gears),
+            deepstack_layer_indices=deepstack_layer_indices,
+        )
 
     fake_quant_state = None
     if args.quant_mode in ("w8a8", "w8a16"):
         require_dopt()
         print(f"[INFO] Preparing dopt_lm ({args.quant_mode}) calibration for layers [{args.start_layer}, {args.end_layer}) ...")
         calib_chunk = Qwen3StateDeltaChunk(
-            lm.layers, text_cfg, args.start_layer, args.end_layer, prepare_export=False
+            lm.layers,
+            text_cfg,
+            args.start_layer,
+            args.end_layer,
+            prepare_export=False,
+            deepstack_layer_indices=deepstack_layer_indices,
         )
         calib_chunk.eval()
         cfg_path = str(route / f"dopt_config.layers_{args.start_layer}_{args.end_layer}.json")
@@ -949,6 +1061,7 @@ def main():
             args.max_ctx,
             prefill_len=max(gears),
             num_prompts=args.num_prompts,
+            deepstack_layer_indices=deepstack_layer_indices,
         )
         qmodel = optimize_model(calib_chunk, cfg_path)
         qmodel.eval()
@@ -961,6 +1074,7 @@ def main():
                     s["rotary_cos"],
                     s["rotary_sin"],
                     s["local_mask"],
+                    *s["deepstacks"],
                     s["past_kv_mask"],
                     *s["past_kvs"],
                 )
@@ -989,7 +1103,12 @@ def main():
 
     # Build export-mode chunk (plain 2D FLinearMatmul)
     export_chunk = Qwen3StateDeltaChunk(
-        lm.layers, text_cfg, args.start_layer, args.end_layer, prepare_export=True
+        lm.layers,
+        text_cfg,
+        args.start_layer,
+        args.end_layer,
+        prepare_export=True,
+        deepstack_layer_indices=deepstack_layer_indices,
     )
     export_chunk.eval()
     if fake_quant_state is not None:
@@ -997,6 +1116,7 @@ def main():
         print(f"[EXPORT] loaded fake_quant_state: missing={len(missing)}, unexpected={len(unexpected)}")
 
     num_layers = args.end_layer - args.start_layer
+    num_ds = len(export_chunk.deepstack_local_indices)
     hidden = int(text_cfg.hidden_size)
     kv_heads = int(text_cfg.num_key_value_heads)
     head_dim = int(text_cfg.head_dim)
@@ -1006,9 +1126,8 @@ def main():
         torch.ones((1, 1, trace_q_len, head_dim), dtype=torch.float32),
         torch.zeros((1, 1, trace_q_len, head_dim), dtype=torch.float32),
         make_causal_local_mask(trace_q_len),
-        make_past_kv_mask(0, args.max_ctx),
     ]
-    input_names = ["hidden_states", "rotary_cos", "rotary_sin", "local_mask", "past_kv_mask"]
+    input_names = ["hidden_states", "rotary_cos", "rotary_sin", "local_mask"]
     output_names = ["hidden_states_out"]
     dynamic_axes = {
         "hidden_states": {1: "q_len"},
@@ -1017,6 +1136,14 @@ def main():
         "local_mask": {2: "q_len", 3: "q_len"},
         "hidden_states_out": {1: "q_len"},
     }
+    for di in range(num_ds):
+        dummy_inputs.append(torch.zeros((1, trace_q_len, hidden), dtype=torch.float32))
+        ds_name = f"deepstack_{di}"
+        input_names.append(ds_name)
+        dynamic_axes[ds_name] = {1: "q_len"}
+
+    dummy_inputs.append(make_past_kv_mask(0, args.max_ctx))
+    input_names.append("past_kv_mask")
     for li in range(num_layers):
         dummy_inputs.append(torch.zeros((1, kv_heads, args.max_ctx, head_dim), dtype=torch.float32))
         dummy_inputs.append(torch.zeros((1, kv_heads, args.max_ctx, head_dim), dtype=torch.float32))
@@ -1063,6 +1190,7 @@ def main():
         args.max_ctx,
         gears,
         args.quant_mode,
+        deepstack_local_indices=export_chunk.deepstack_local_indices,
     )
     print(f"[DONE] route_config={route_cfg_path}")
     print(f"[DONE] plugin_meta ={plugin_meta_path}")

@@ -621,17 +621,28 @@ public:
             ctx->backend()->onCopyBuffer(inputs[i], mStagingInputs[i].get());
         }
 
-        // 2. Apply speculative/KV rollback (meta->remove) before NPU execution
+        // 2. Apply speculative/KV rollback (meta->remove) or full reset before NPU execution
         KVMeta* meta = static_cast<KVMeta*>(ctx->backend()->getRuntime()->pMeta);
-        if (nullptr != meta && !mStates.empty() && meta->remove > 0) {
-            if (static_cast<int>(meta->remove) > mStateCurrent) {
-                MNN_ERROR("MNN_CANN: KVMeta remove (%zu) exceeds current KV length (%d).\n",
-                          meta->remove, mStateCurrent);
-                return false;
+        if (nullptr != meta && !mStates.empty()) {
+            if (meta->remove > 0) {
+                if (static_cast<int>(meta->remove) > mStateCurrent) {
+                    // Tolerate repeated reset() when meta->remove == meta->previous > mStateCurrent
+                    if (meta->remove == meta->previous) {
+                        if (mStateCurrent > 0) {
+                            writeMaskRange(mMaskBuffer->ptr, mStateDtype, 0, mStateCurrent, mMinMaskValue);
+                            mStateCurrent = 0;
+                        }
+                    } else {
+                        MNN_ERROR("MNN_CANN: KVMeta remove (%zu) exceeds current KV length (%d).\n",
+                                  meta->remove, mStateCurrent);
+                        return false;
+                    }
+                } else {
+                    mStateCurrent -= static_cast<int>(meta->remove);
+                    writeMaskRange(mMaskBuffer->ptr, mStateDtype, mStateCurrent, static_cast<int>(meta->remove),
+                                   mMinMaskValue);
+                }
             }
-            mStateCurrent -= static_cast<int>(meta->remove);
-            writeMaskRange(mMaskBuffer->ptr, mStateDtype, mStateCurrent, static_cast<int>(meta->remove),
-                           mMinMaskValue);
         }
 
         // 3. Dispatch Kirin 9030 NPU `.omc` on active gear

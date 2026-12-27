@@ -373,18 +373,28 @@ bool Llm::load() {
 
     int decode_type_num = 1;
     int verify_length = 1;
-    if(mInSpec) {
-        // decode one token or mDraftLength token
-        decode_type_num = 2;
-        verify_length = mDraftLength + 1;
-        // speculative decode module
-        mModulePool[std::make_pair(verify_length, true)].reset(Module::clone(mModule.get()));
+    if (mValidBlockSize.empty()) {
+        if (mInSpec) {
+            // decode one token or mDraftLength token
+            decode_type_num = 2;
+            verify_length = mDraftLength + 1;
+            // speculative decode module
+            mModulePool[std::make_pair(verify_length, true)].reset(Module::clone(mModule.get()));
+        }
+        // autoregressive decode module
+        mModulePool[std::make_pair(1, false)].reset(Module::clone(mModule.get()));
+        // prefill module
+        mModulePool[std::make_pair(mPrefillKey, mConfig->all_logits())] = mModule;
+    } else {
+        // Chunked/multi-gear mode (e.g. CANN / QNN OpType_Plugin) shares a single
+        // Module and persistent KV cache across all gears; avoid cloning a duplicate
+        // Module that forwardRaw() will never dispatch.
+        if (mInSpec) {
+            decode_type_num = 2;
+            verify_length = mDraftLength + 1;
+        }
+        mModulePool[std::make_pair(mPrefillKey, mConfig->all_logits())] = mModule;
     }
-
-    // autoregressive decode module
-    mModulePool[std::make_pair(1, false)].reset(Module::clone(mModule.get()));
-    // prefill module
-    mModulePool[std::make_pair(mPrefillKey, mConfig->all_logits())] = mModule;
 
     // module input varp setting
     logitsLastIdx = _var<int>({-1}, {1});
@@ -682,29 +692,19 @@ std::vector<VARP> Llm::forwardVec(MNN::Express::VARP input_embeds) {
     MNN::Express::ExecutorScope s(mExecutor);
     
     int seq_len         = input_embeds->getInfo()->dim[mSeqLenIndex];
-#if MOBIINFER_MNN == 1
-    // Reset chunk window. Set per-chunk inside the loops below; default -1
-    // signals "not chunked" so Omni::forwardRaw passes mExtraArgs through
-    // unchanged (correct for single-shot prefill and pure decode).
+    // Reset chunk window unconditionally (needed by both QNN and CANN multi-gear
+    // chunked prefill regardless of MOBIINFER_MNN).
     mChunkStart = -1;
     mChunkSize  = 0;
-#else
-    // Prepare PLE extra arg
     Express::VARPS extraArgs;
     if (mPleInput.get()) {
         extraArgs.push_back(mPleInput);
     }
-#endif
     if (0 == mBlockSize) {
         mMeta->add = seq_len;
         auto attention_mask = gen_attention_mask(seq_len);
         auto position_ids = gen_position_ids(seq_len);
-#if MOBIINFER_MNN == 1
-        auto res = forwardRaw(input_embeds, attention_mask, position_ids);
-
-#else
         auto res = forwardRaw(input_embeds, attention_mask, position_ids, extraArgs);
-#endif
         return res;
     }
     // For decode can't support seq_len <= mBlockSize
@@ -740,22 +740,20 @@ std::vector<VARP> Llm::forwardVec(MNN::Express::VARP input_embeds) {
     for (int i=0; i<blockNumber; ++i) {
         logits.clear();
         mMeta->add = blockSize;
+        // Set chunk window BEFORE gen_position_ids() so Omni::gen_position_ids()
+        // slices mPositionIds at [mChunkStart : mChunkStart + blockSize] and
+        // Omni::forwardRaw() slices deepstack_embeds to [3, blockSize, H].
+        mChunkStart = i * blockSize;
+        mChunkSize  = blockSize;
         auto embed = embeddings[i];
         auto attention_mask = gen_attention_mask(blockSize);
         auto position_ids = gen_position_ids(blockSize);
-#if MOBIINFER_MNN == 1
-        // Tell forwardRaw which slice of the full mExtraArgs (deepstack) goes
-        // with this chunk so QNN's [3, blockSize, H] baked input matches.
-        mChunkStart = i * blockSize;
-        mChunkSize  = blockSize;
-        logits = forwardRaw(embed, attention_mask, position_ids);
-#else
         Express::VARPS blockExtraArgs;
         if (!pleChunks.empty()) blockExtraArgs.push_back(pleChunks[i]);
         logits = forwardRaw(embed, attention_mask, position_ids, blockExtraArgs);
-#endif
         if(logits.empty()) {
             mChunkStart = -1;
+            mChunkSize  = 0;
             return logits;
         }
         updateContext(blockSize, 0);
@@ -787,34 +785,28 @@ std::vector<VARP> Llm::forwardVec(MNN::Express::VARP input_embeds) {
                 input_embeds = newEmbed;
             }
         }
-        auto attention_mask = gen_attention_mask(forwardSize);
-        auto position_ids = gen_position_ids(forwardSize);
-#if MOBIINFER_MNN == 1
         // Tail chunk follows the completed blockNumber * blockSize tokens.
-        // Set mChunkSize = forwardSize (already padded to a baked-graph shape)
-        // so the deepstack slice matches; mChunkStart = absolute offset.
-        // For pure decode (single-token), runtime is gen_seq_len > 0 so this
-        // path may be hit with forwardSize == 1; mChunkSize == 1 is still
-        // correct -- Omni::forwardRaw will simply pass through [3,1,H].
+        // Set chunk window BEFORE gen_position_ids() so both mRoPE position_ids
+        // and deepstack_embeds align with the padded gear length `forwardSize`.
         mChunkStart = blockNumber * blockSize;
         mChunkSize  = forwardSize;
+        auto attention_mask = gen_attention_mask(forwardSize);
+        auto position_ids = gen_position_ids(forwardSize);
 #ifdef DBG_DEEPSTACK
         printf("[DBG_DEEPSTACK] forwardVec: about to call remainder forwardRaw chunk[%d:%d] forwardSize=%d hasPad=%d blockRemain=%d\n",
                mChunkStart, mChunkStart + mChunkSize, forwardSize, (int)hasPad, blockRemain);
         fflush(stdout);
 #endif
-        logits = forwardRaw(input_embeds, attention_mask, position_ids);
+        Express::VARPS remainExtraArgs;
+        if (!pleChunks.empty()) remainExtraArgs.push_back(pleChunks.back());
+        logits = forwardRaw(input_embeds, attention_mask, position_ids, remainExtraArgs);
 #ifdef DBG_DEEPSTACK
         printf("[DBG_DEEPSTACK] forwardVec: remainder forwardRaw returned, logits.size=%zu\n", logits.size());
         fflush(stdout);
 #endif
-#else
-        Express::VARPS remainExtraArgs;
-        if (!pleChunks.empty()) remainExtraArgs.push_back(pleChunks.back());
-        logits = forwardRaw(input_embeds, attention_mask, position_ids, remainExtraArgs);
-#endif
         if(logits.empty()) {
             mChunkStart = -1;
+            mChunkSize  = 0;
             return logits;
         }
     }

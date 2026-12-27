@@ -2391,6 +2391,11 @@ VARP Omni::embedding(const std::vector<int>& input_ids) {
             fflush(stdout);
         }
 #endif
+    } else if (mConfig->has_deepstack() && !mExtraArgs.empty()) {
+        // Text-only prompt: reset placeholder to zeros so stale multimodal
+        // deepstack_embeds from a previous turn never leak into a text turn.
+        const int H = mConfig->hidden_size();
+        mExtraArgs[0] = Express::_Fill(_var<int>({3, 1, H}, {3}), _Scalar<float>(0.0));
     }
     return mergedEmbed;
 }
@@ -2424,15 +2429,26 @@ VARP Omni::gen_position_ids(int seq_len) {
             ptr[i + seq_len * 2] = pos;
         }
     } else {
+        // During chunked prefill (mChunkStart >= 0), mContext->all_seq_len has
+        // already been incremented by mChunkStart via updateContext(blockSize, 0)
+        // for prior chunks of the same turn, while mPositionIds stores the full
+        // prompt's compressed 3D mRoPE timeline starting from 0.
+        const int posStart   = (mChunkStart >= 0) ? mChunkStart : 0;
+        const int baseOffset = (mChunkStart >= 0) ? (mContext->all_seq_len - mChunkStart) : mContext->all_seq_len;
+        const int posCount   = static_cast<int>(mPositionIds.mT.size());
+        const int lastT      = posCount > 0 ? mPositionIds.mT.back() : -1;
+        const int lastH      = posCount > 0 ? mPositionIds.mH.back() : -1;
+        const int lastW      = posCount > 0 ? mPositionIds.mW.back() : -1;
         for (int i = 0; i < seq_len; i++) {
-            int mT_val = i < mPositionIds.mT.size() ? mPositionIds.mT[i] : i;
-            int mH_val = i < mPositionIds.mH.size() ? mPositionIds.mH[i] : i;
-            int mW_val = i < mPositionIds.mW.size() ? mPositionIds.mW[i] : i;
-            ptr[i] = mT_val + mContext->all_seq_len;
-            ptr[i + seq_len] = mH_val + mContext->all_seq_len;
-            ptr[i + seq_len * 2] = mW_val + mContext->all_seq_len;
+            const int idx = posStart + i;
+            int mT_val = idx < posCount ? mPositionIds.mT[idx] : (lastT + (idx - posCount + 1));
+            int mH_val = idx < posCount ? mPositionIds.mH[idx] : (lastH + (idx - posCount + 1));
+            int mW_val = idx < posCount ? mPositionIds.mW[idx] : (lastW + (idx - posCount + 1));
+            ptr[i]               = mT_val + baseOffset;
+            ptr[i + seq_len]     = mH_val + baseOffset;
+            ptr[i + seq_len * 2] = mW_val + baseOffset;
         }
-        if (mTalker) {
+        if (mTalker && posStart == 0) {
             mTalker->setPostionIds(mPositionIds);
         }
     }
