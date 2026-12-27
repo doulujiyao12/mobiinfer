@@ -7,11 +7,12 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"
+USER_OUT_ROOT="${OUT_ROOT:-}"
 source "${SCRIPT_DIR}/../cann920_kirin9030_vit_route/env_cann920.sh"
 cann920_setup_env
 
 MODEL_PATH="${MODEL_PATH:-/temp/models/mobi0402_2B_halfimage_rl}"
-OUT_ROOT="${OUT_ROOT:-/home/ma-user/workspace/fdh/mobinfer-temp/kirin9030_llm_plugin/qwen3vl_2b_full28_w8a8}"
+OUT_ROOT="${USER_OUT_ROOT:-/home/ma-user/workspace/fdh/mobinfer-temp/kirin9030_llm_plugin/qwen3vl_2b_full28_w8a8}"
 QUANT_MODE="${QUANT_MODE:-w8a8}"
 GEARS="${GEARS:-1,64}"
 MAX_CTX="${MAX_CTX:-2048}"
