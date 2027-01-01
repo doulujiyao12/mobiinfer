@@ -1,0 +1,380 @@
+{
+  "soc": "kirinx90",
+  "sdk": "CANN 9.2.0 + CANN Kit 7.0.1.1",
+  "simulator": "CAModelV300",
+  "projection": "Qwen3.5-2B layer 0 mlp.up_proj",
+  "group": 64,
+  "refine": true,
+  "fixture": "last M consecutive prompt activations from fixture.py --rows 8",
+  "source_sha256": "84fbf865bbf25a1608b1f6255bbd9332735d5a61f4c683aaf5a526652f70c733",
+  "comparison": "Same inputs through M=1, output bytes identical",
+  "baseline": "previous single-token OMC",
+  "runs": {
+    "w4a8": {
+      "single_token": {
+        "bits": 8,
+        "previous_ticks": 329136,
+        "candidate_ticks": 326778,
+        "reduction_percent": 0.7164211754411509,
+        "speedup": 1.0072159080476655
+      },
+      "widths": [
+        {
+          "bits": 8,
+          "k": 2048,
+          "n": 6144,
+          "max_row_l2": 2.3122226996784987e-06,
+          "kernel": "71f4345feb7398b99c6c786ab0b01f6f7b28207afff4cab96bdbb6bb27663280",
+          "m": 1,
+          "ticks": 326778,
+          "ticks_per_row": 326778.0,
+          "serial_ticks": [
+            326778
+          ],
+          "speedup": 1.0,
+          "break_even_tokens": 1.0,
+          "vs_original_l2": 0.08905149969854056,
+          "fp16_exact": 6142,
+          "omc_bytes": 7087461
+        },
+        {
+          "bits": 8,
+          "k": 2048,
+          "n": 6144,
+          "max_row_l2": 1.4564477230320376e-05,
+          "kernel": "d7908fd808be46a961836485b4ea9393a5b77d866825c39bf3fd18db7bfb36de",
+          "m": 2,
+          "ticks": 329790,
+          "ticks_per_row": 164895.0,
+          "serial_ticks": [
+            326816,
+            326778
+          ],
+          "speedup": 1.981849055459535,
+          "break_even_tokens": 1.0091585908071372,
+          "vs_original_l2": 0.08814197273406604,
+          "fp16_exact": 12284,
+          "omc_bytes": 7087471
+        },
+        {
+          "bits": 8,
+          "k": 2048,
+          "n": 6144,
+          "max_row_l2": 1.4564477230320376e-05,
+          "kernel": "2ceea2167cad06ddc51bd9319776e45abefc46a09ac1075438760f51e27e49eb",
+          "m": 3,
+          "ticks": 330690,
+          "ticks_per_row": 110230.0,
+          "serial_ticks": [
+            326822,
+            326816,
+            326778
+          ],
+          "speedup": 2.9647585351840093,
+          "break_even_tokens": 1.011886790913245,
+          "vs_original_l2": 0.08798074301714365,
+          "fp16_exact": 18428,
+          "omc_bytes": 7087727
+        },
+        {
+          "bits": 8,
+          "k": 2048,
+          "n": 6144,
+          "max_row_l2": 1.4564477230320376e-05,
+          "kernel": "f689d6a139cebeeba232bf38f9b653564a7617a5342ecfd06483f0308a0ead20",
+          "m": 4,
+          "ticks": 332094,
+          "ticks_per_row": 83023.5,
+          "serial_ticks": [
+            326799,
+            326822,
+            326816,
+            326778
+          ],
+          "speedup": 3.936280089372286,
+          "break_even_tokens": 1.0161878497416263,
+          "vs_original_l2": 0.08728184959919401,
+          "fp16_exact": 24569,
+          "omc_bytes": 7087487
+        },
+        {
+          "bits": 8,
+          "k": 2048,
+          "n": 6144,
+          "max_row_l2": 1.4564477230320376e-05,
+          "kernel": "6aeb478577cac6bdabd9230a2d0d865d811d1262a5b7894cac89874208bfc6a9",
+          "m": 5,
+          "ticks": 334236,
+          "ticks_per_row": 66847.2,
+          "serial_ticks": [
+            326829,
+            326799,
+            326822,
+            326816,
+            326778
+          ],
+          "speedup": 4.888892878086143,
+          "break_even_tokens": 1.0227264382109662,
+          "vs_original_l2": 0.08688340188233898,
+          "fp16_exact": 30710,
+          "omc_bytes": 7087743
+        },
+        {
+          "bits": 8,
+          "k": 2048,
+          "n": 6144,
+          "max_row_l2": 1.4564477230320376e-05,
+          "kernel": "5ac19a3b67cebf65e23fae1e424aab772a3acded0a7db22bbf6cd41d4ec3f532",
+          "m": 6,
+          "ticks": 335184,
+          "ticks_per_row": 55864.0,
+          "serial_ticks": [
+            326813,
+            326829,
+            326799,
+            326822,
+            326816,
+            326778
+          ],
+          "speedup": 5.850091293140484,
+          "break_even_tokens": 1.0256250200805057,
+          "vs_original_l2": 0.08745524093383247,
+          "fp16_exact": 36846,
+          "omc_bytes": 7087743
+        },
+        {
+          "bits": 8,
+          "k": 2048,
+          "n": 6144,
+          "max_row_l2": 1.548970764658079e-05,
+          "kernel": "1bac3a349c360be0a978b5dfb806286483f9a8326681828d11263395ab7134cd",
+          "m": 7,
+          "ticks": 336839,
+          "ticks_per_row": 48119.857142857145,
+          "serial_ticks": [
+            326763,
+            326813,
+            326829,
+            326799,
+            326822,
+            326816,
+            326778
+          ],
+          "speedup": 6.791434483536645,
+          "break_even_tokens": 1.0307100829683251,
+          "vs_original_l2": 0.08788733762476439,
+          "fp16_exact": 42987,
+          "omc_bytes": 7087743
+        },
+        {
+          "bits": 8,
+          "k": 2048,
+          "n": 6144,
+          "max_row_l2": 1.548970764658079e-05,
+          "kernel": "d555ac6abc08de828415abd1be6a13fbd90d16799c485a17a4687bcea5675442",
+          "m": 8,
+          "ticks": 337948,
+          "ticks_per_row": 42243.5,
+          "serial_ticks": [
+            326791,
+            326763,
+            326813,
+            326829,
+            326799,
+            326822,
+            326816,
+            326778
+          ],
+          "speedup": 7.736133961437854,
+          "break_even_tokens": 1.0341082561234634,
+          "vs_original_l2": 0.08796368503299297,
+          "fp16_exact": 49130,
+          "omc_bytes": 7087743
+        }
+      ]
+    },
+    "w4a16": {
+      "single_token": {
+        "bits": 16,
+        "previous_ticks": 709336,
+        "candidate_ticks": 668697,
+        "reduction_percent": 5.729160792628596,
+        "speedup": 1.0607734145659393
+      },
+      "widths": [
+        {
+          "bits": 16,
+          "k": 2048,
+          "n": 6144,
+          "max_row_l2": 2.892559723668588e-07,
+          "kernel": "ffff78c1c6c54732ac4712e780eab7a19f5a7ebd4cb87553504ecca45373570d",
+          "m": 1,
+          "ticks": 668697,
+          "ticks_per_row": 668697.0,
+          "serial_ticks": [
+            668697
+          ],
+          "speedup": 1.0,
+          "break_even_tokens": 1.0,
+          "vs_original_l2": 0.0885282723654513,
+          "fp16_exact": 6142,
+          "omc_bytes": 7087209
+        },
+        {
+          "bits": 16,
+          "k": 2048,
+          "n": 6144,
+          "max_row_l2": 3.635148682246552e-06,
+          "kernel": "d979371adde0af16e60d51faa5780620e5e2d69ce8a797524f24dd01ebe397e3",
+          "m": 2,
+          "ticks": 988615,
+          "ticks_per_row": 494307.5,
+          "serial_ticks": [
+            668694,
+            668697
+          ],
+          "speedup": 1.3527925431032304,
+          "break_even_tokens": 1.4784232883277963,
+          "vs_original_l2": 0.0878377736219236,
+          "fp16_exact": 12283,
+          "omc_bytes": 7087987
+        },
+        {
+          "bits": 16,
+          "k": 2048,
+          "n": 6144,
+          "max_row_l2": 9.115465832197792e-06,
+          "kernel": "4bf480018180e93830946cc5d9f7e9bce2e31e46459f5971f47f7ea4997d01d2",
+          "m": 3,
+          "ticks": 1350612,
+          "ticks_per_row": 450204.0,
+          "serial_ticks": [
+            668678,
+            668694,
+            668697
+          ],
+          "speedup": 1.4853036993599937,
+          "break_even_tokens": 2.0197889504299207,
+          "vs_original_l2": 0.08765067801284307,
+          "fp16_exact": 18424,
+          "omc_bytes": 7087219
+        },
+        {
+          "bits": 16,
+          "k": 2048,
+          "n": 6144,
+          "max_row_l2": 9.115465832197792e-06,
+          "kernel": "ce3f34101359f009f10f2ece92fbd7cb4ab10b44724c547c0281c3d0b3114661",
+          "m": 4,
+          "ticks": 1597685,
+          "ticks_per_row": 399421.25,
+          "serial_ticks": [
+            668684,
+            668678,
+            668694,
+            668697
+          ],
+          "speedup": 1.6741429005091741,
+          "break_even_tokens": 2.389282300085279,
+          "vs_original_l2": 0.08693800975312996,
+          "fp16_exact": 24563,
+          "omc_bytes": 7087747
+        },
+        {
+          "bits": 16,
+          "k": 2048,
+          "n": 6144,
+          "max_row_l2": 9.115465832197792e-06,
+          "kernel": "048dc40c140653853c0b64f2ad88f64911cc5caf25575a44ecba2efefca6e310",
+          "m": 5,
+          "ticks": 2282566,
+          "ticks_per_row": 456513.2,
+          "serial_ticks": [
+            668679,
+            668684,
+            668678,
+            668694,
+            668697
+          ],
+          "speedup": 1.4647690362513066,
+          "break_even_tokens": 3.4135074378662402,
+          "vs_original_l2": 0.08653553305949084,
+          "fp16_exact": 30704,
+          "omc_bytes": 7088515
+        },
+        {
+          "bits": 16,
+          "k": 2048,
+          "n": 6144,
+          "max_row_l2": 9.115465832197792e-06,
+          "kernel": "44f4fe9748656b5336a5b2e0cb3b7a79de3f97af6c7aaec18e14188cfe575aea",
+          "m": 6,
+          "ticks": 2600502,
+          "ticks_per_row": 433417.0,
+          "serial_ticks": [
+            668701,
+            668679,
+            668684,
+            668678,
+            668694,
+            668697
+          ],
+          "speedup": 1.5428301920167722,
+          "break_even_tokens": 3.888956821720516,
+          "vs_original_l2": 0.08708449659753595,
+          "fp16_exact": 36844,
+          "omc_bytes": 7088771
+        },
+        {
+          "bits": 16,
+          "k": 2048,
+          "n": 6144,
+          "max_row_l2": 9.115465832197792e-06,
+          "kernel": "2b85b638343dfedd1fcaa70cf7d10bb10c6383aacbb35e7e969ae5a07c84489c",
+          "m": 7,
+          "ticks": 2936200,
+          "ticks_per_row": 419457.14285714284,
+          "serial_ticks": [
+            668685,
+            668701,
+            668679,
+            668684,
+            668678,
+            668694,
+            668697
+          ],
+          "speedup": 1.594175464886588,
+          "break_even_tokens": 4.390984652682501,
+          "vs_original_l2": 0.08751877757733918,
+          "fp16_exact": 42985,
+          "omc_bytes": 7089027
+        },
+        {
+          "bits": 16,
+          "k": 2048,
+          "n": 6144,
+          "max_row_l2": 9.191319909100437e-06,
+          "kernel": "cacab6963441b7776c49b434cced55b51edab25cd89acd396f8028bb777053a4",
+          "m": 8,
+          "ticks": 3187807,
+          "ticks_per_row": 398475.875,
+          "serial_ticks": [
+            668689,
+            668685,
+            668701,
+            668679,
+            668684,
+            668678,
+            668694,
+            668697
+          ],
+          "speedup": 1.6781150803671614,
+          "break_even_tokens": 4.767253505790347,
+          "vs_original_l2": 0.08757895145468576,
+          "fp16_exact": 49127,
+          "omc_bytes": 7088259
+        }
+      ]
+    }
+  }
+}

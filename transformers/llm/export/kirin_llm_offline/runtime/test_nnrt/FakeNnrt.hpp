@@ -21,6 +21,7 @@ HiAI_Compatibility HMS_HiAICompatibility_CheckFromFile(const char*);
 OH_NN_ReturnCode OH_NNDevice_GetAllDevicesID(const size_t**, uint32_t*);
 OH_NN_ReturnCode OH_NNDevice_GetName(size_t, const char**);
 OH_NNCompilation* OH_NNCompilation_ConstructWithOfflineModelFile(const char*);
+OH_NNCompilation* OH_NNCompilation_ConstructWithOfflineModelBuffer(const void*, size_t);
 OH_NN_ReturnCode OH_NNCompilation_SetDevice(OH_NNCompilation*, size_t);
 OH_NN_ReturnCode HMS_HiAIOptions_SetModelDeviceOrder(OH_NNCompilation*, HiAI_ExecuteDevice*, size_t);
 OH_NN_ReturnCode HMS_HiAIOptions_SetFallbackMode(OH_NNCompilation*, HiAI_FallbackMode);

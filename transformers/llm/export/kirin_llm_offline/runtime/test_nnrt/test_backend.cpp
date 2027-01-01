@@ -11,7 +11,7 @@
 #include <unistd.h>
 #include <vector>
 
-struct OH_NNCompilation { int slice = -1; bool kv = false; };
+struct OH_NNCompilation { int slice = -1; bool kv = false; const void* buffer = nullptr; };
 struct OH_NNExecutor { int slice = -1; bool kv = false; };
 struct NN_TensorDesc { bool input; int slice = -1; bool kv = false; size_t index = 0; };
 struct NN_Tensor { std::vector<float> data = std::vector<float>(2); };
@@ -58,6 +58,12 @@ OH_NNCompilation* OH_NNCompilation_ConstructWithOfflineModelFile(const char* pat
     result->kv = kvPath == path;
     return result;
 }
+OH_NNCompilation* OH_NNCompilation_ConstructWithOfflineModelBuffer(const void* buffer, size_t n) {
+    assert(n == 7 && !std::memcmp(buffer, "fixture", n));
+    auto* result = new OH_NNCompilation;
+    result->buffer = buffer;
+    return result;
+}
 OH_NN_ReturnCode OH_NNCompilation_SetDevice(OH_NNCompilation*, size_t) { return step("OH_NNCompilation_SetDevice"); }
 OH_NN_ReturnCode HMS_HiAIOptions_SetModelDeviceOrder(OH_NNCompilation*, HiAI_ExecuteDevice*, size_t) {
     return step("HMS_HiAIOptions_SetModelDeviceOrder");
@@ -68,15 +74,22 @@ OH_NN_ReturnCode HMS_HiAIOptions_SetFallbackMode(OH_NNCompilation*, HiAI_Fallbac
 OH_NN_ReturnCode HMS_HiAIOptions_SetBandMode(OH_NNCompilation*, HiAI_BandMode) {
     return step("HMS_HiAIOptions_SetBandMode_NORMAL");
 }
-OH_NN_ReturnCode OH_NNCompilation_Build(OH_NNCompilation*) {
+OH_NN_ReturnCode OH_NNCompilation_Build(OH_NNCompilation* compilation) {
+    if (failure == "buffer_memory" && compilation->buffer) return OH_NN_MEMORY_ERROR;
     executorsAtBuild.push_back(liveExecutors);
     return step("OH_NNCompilation_Build");
 }
-void OH_NNCompilation_Destroy(OH_NNCompilation** p) { delete *p; *p = nullptr; ++compilationsDestroyed; }
+void OH_NNCompilation_Destroy(OH_NNCompilation** p) {
+    if ((*p)->buffer) assert(!std::memcmp((*p)->buffer, "fixture", 7));
+    delete *p;
+    *p = nullptr;
+    ++compilationsDestroyed;
+}
 OH_NNExecutor* OH_NNExecutor_Construct(OH_NNCompilation* c) {
     // Model a resource-constrained service: Build succeeds but another live
     // model prevents executor preparation, matching the device failure stage.
     if (step("OH_NNExecutor_Construct") != OH_NN_SUCCESS || liveExecutors >= executorLimit) return nullptr;
+    if ((failure == "file_only" || failure == "buffer_memory") && !c->buffer) return nullptr;
     peakExecutors = std::max(peakExecutors, ++liveExecutors);
     return new OH_NNExecutor{c->slice, c->kv};
 }
@@ -172,6 +185,59 @@ int main(int argc, char** argv) {
     Graph graph; graph.name = "embedding_decode"; graph.path = path;
     graph.inputs.push_back({"hidden_states_in", DType::F32, {1, 2}});
     graph.outputs.push_back({"hidden_states", DType::F32, {1, 2}});
+#ifdef KIRIN_NNRT_ONLY
+    graph.name = "p0a";
+    std::string logs, error;
+    auto backend = createNnrtBackend([&](const std::string& line) { logs += line + "\n"; });
+    failure = "file_only";
+    assert(backend->probe(graph, error) && error.empty());
+    assert(compilationsDestroyed == 2 && liveExecutors == 1);
+    assert(logs.find("source=file") != std::string::npos && logs.find("source=buffer") != std::string::npos);
+    backend->release();
+    assert(backend->probe(graph, error) && compilationsDestroyed == 3);
+    backend->release();
+    failure = "OH_NNExecutor_Construct";
+    assert(!backend->probe(graph, error));
+    assert(compilationsDestroyed == 5 && liveExecutors == 0 && liveTensors == 0);
+    assert(error.find("result=nullptr") != std::string::npos && error.find("alternate") != std::string::npos);
+    failure = "OH_NNCompilation_Build";
+    assert(!backend->probe(graph, error));
+    assert(compilationsDestroyed == 6 && error.find("OH_NNCompilation_Build") != std::string::npos);
+    failure.clear();
+    executorLimit = 64;
+    backend->configure({1, 1, 0, false, true}); // PC ignores the old graph and byte caps.
+    const int builds = compilationsDestroyed, destroyed = executorsDestroyed;
+    for (int round = 0; round < 2; ++round) {
+        for (int i = 0; i < 58; ++i) {
+            graph.name = "graph" + std::to_string(i);
+            error.clear();
+            assert(backend->probe(graph, error));
+            assert(backend->isResident(graph.name));
+        }
+        backend->releaseGraphs(); // prefill to decode
+        assert(liveExecutors == 58 && executorsDestroyed == destroyed);
+        assert(compilationsDestroyed == builds + 58);
+    }
+    graph.name = "unavailable";
+    failure = "OH_NNExecutor_Construct";
+    assert(!backend->probe(graph, error) && compilationsDestroyed == builds + 60);
+    assert(liveExecutors == 58 && executorsDestroyed == destroyed);
+    assert(logs.find("resident=58") != std::string::npos);
+    assert(logs.find("level=cache_backoff") == std::string::npos);
+    // Use an uncached path so the transport order is file then buffer.
+    auto extra = graph;
+    extra.path = std::string("/tmp/./") + (path + 5);
+    failure = "buffer_memory";
+    error.clear();
+    assert(!backend->probe(extra, error));
+    assert(!executorConstructionFailed(error) && error.find("OH_NN_MEMORY_ERROR") != std::string::npos);
+    assert(logs.find("OH_NN_MEMORY_ERROR") != std::string::npos);
+    assert(liveExecutors == 58 && executorsDestroyed == destroyed);
+    backend->release();
+    assert(liveExecutors == 0 && liveTensors == 0 && executorsDestroyed == destroyed + 58);
+    unlink(path);
+    return 0;
+#endif
     {
         char directory[] = "/tmp/kirin_external_weights_XXXXXX"; assert(mkdtemp(directory));
         const auto weightPath = std::string(directory) + "/SubGraph_0.weight";

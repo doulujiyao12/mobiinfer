@@ -5,8 +5,10 @@
 #include "PortBinding.hpp"
 #include "EmbeddingSlices.hpp"
 #include "KvTransfer.hpp"
+#ifndef KIRIN_NNRT_ONLY
 #include "CANNKit/hiai_helper.h"
 #include "CANNKit/hiai_options.h"
+#endif
 #include "neural_network_runtime/neural_network_core.h"
 
 #include <algorithm>
@@ -19,6 +21,12 @@
 #include <map>
 #include <sstream>
 #include <sys/stat.h>
+#ifdef KIRIN_NNRT_ONLY
+#include <fcntl.h>
+#include <set>
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace KirinFullNpu {
 namespace {
@@ -54,6 +62,30 @@ std::string resourceSnapshot() {
     }
     return result;
 }
+
+#ifdef KIRIN_NNRT_ONLY
+// NNRT borrows the pointer until OH_NNCompilation_Destroy. Only embedded
+// OMCs qualify, so the compilation never has to outlive this mapping.
+struct OfflineBuffer {
+    void* data = MAP_FAILED;
+    size_t size = 0;
+
+    bool map(const std::string& path, size_t length) {
+        int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd < 0) return false;
+        struct stat info {};
+        if (fstat(fd, &info) == 0 && S_ISREG(info.st_mode) && size_t(info.st_size) == length) {
+            size = length;
+            data = mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0);
+        }
+        close(fd);
+        return data != MAP_FAILED;
+    }
+    ~OfflineBuffer() {
+        if (data != MAP_FAILED) munmap(data, size);
+    }
+};
+#endif
 
 struct TensorStorage {
     NN_Tensor* handle = nullptr;
@@ -94,6 +126,10 @@ public:
     void configure(const BackendOptions& value) override {
         resident.clear(); kvBuffers.clear(); kvBytes = 0; options = value; configured = true;
         restorePolicy();
+        if (options.keepResident) {
+            if (diagnosticsEnabled()) log("[FULL_NPU] level=cache_config policy=keep_until_unload");
+            return;
+        }
         if (diagnosticsEnabled()) log("[FULL_NPU] level=cache_config max_graphs=" + std::to_string(effectiveGraphs) +
                      " model_budget_bytes=" + std::to_string(options.residentModelBytes) +
                      " kv_budget_bytes=" + std::to_string(effectiveKvBytes));
@@ -113,10 +149,16 @@ public:
         return resident.find(name) != resident.end();
     }
     void releaseGraphs() override {
+        if (options.keepResident) return;
         resident.clear();
         restorePolicy();
     }
-    void release() override { releaseGraphs(); kvBuffers.clear(); kvBytes = 0; }
+    void release() override {
+        resident.clear();
+        restorePolicy();
+        kvBuffers.clear();
+        kvBytes = 0;
+    }
     bool run(const Graph& g, const std::vector<View>& inputs,
              std::vector<std::vector<float>>& outputs, std::string& error) override {
         outputs.clear();
@@ -180,7 +222,13 @@ public:
         const double runMs = verbose ? elapsedMs(runBegin) : 0;
         if (ret != OH_NN_SUCCESS) {
             for (auto& t : device->inputs) t.storage->sync = {};
-            error = "NNRT RunSync returned " + std::to_string(int(ret)); return false;
+#ifdef KIRIN_NNRT_ONLY
+            error = "step=OH_NNExecutor_RunSync ret=" + returnCode(ret) +
+                    " resident=" + std::to_string(resident.size()) + resourceSnapshot();
+#else
+            error = "NNRT RunSync returned " + std::to_string(int(ret));
+#endif
+            return false;
         }
         const auto outputBegin = verbose ? Clock::now() : Clock::time_point{};
         outputs.clear();
@@ -223,7 +271,11 @@ private:
 
     InitWeights externalWeightApi(std::string& evidence) {
         if (weightInit) return weightInit;
+#ifdef KIRIN_NNRT_ONLY
+        const char* version = nullptr;
+#else
         const char* version = HMS_HiAI_GetVersion();
+#endif
         evidence = "hiai_version=" + std::string(version ? version : "unavailable");
         auto loaderError = []() {
             const char* value = dlerror();
@@ -289,6 +341,7 @@ private:
         return bytes;
     }
     bool backoff(const Graph& g, const std::string& reason) {
+        if (options.keepResident) return false;
         // Every retry removes a model or the pool, bounding recovery attempts.
         // A failed larger working set must not also discard the KV optimization
         // or poison all subsequent requests/phases with single-model residency.
@@ -305,12 +358,42 @@ private:
         return true;
     }
 
+#ifdef KIRIN_NNRT_ONLY
+    std::set<std::string> preferBuffer;
+#endif
     DeviceGraph* load(const Graph& g, std::string& error, bool cacheKv = false) {
         auto previous = resident.find(g.name);
         if (previous != resident.end()) {
             previous->second->used = ++clock;
             return previous->second.get();
         }
+#ifdef KIRIN_NNRT_ONLY
+        const bool buffer = g.weightDir.empty() && preferBuffer.count(g.path) != 0;
+        auto* result = loadOnce(g, error, cacheKv, buffer);
+        if (result || !g.weightDir.empty() || !executorConstructionFailed(error)) return result;
+        // In PC mode an alternative load must leave every working executor intact.
+        // Change just the model transport, once, without changing the graph.
+        const std::string firstError = error;
+        error.clear();
+        result = loadOnce(g, error, cacheKv, !buffer);
+        if (!result) {
+            // Do not turn an explicit memory error from the second attempt into
+            // a request to try another graph family.
+            if (error.find("OH_NN_MEMORY_ERROR") == std::string::npos)
+                error = firstError + " alternate={" + error + "}";
+            else
+                error += " after={" + firstError + "}";
+            return nullptr;
+        }
+        if (buffer) preferBuffer.erase(g.path);
+        else preferBuffer.insert(g.path);
+        return result;
+#else
+        return loadOnce(g, error, cacheKv, false);
+#endif
+    }
+
+    DeviceGraph* loadOnce(const Graph& g, std::string& error, bool cacheKv, bool buffer) {
         const bool verbose = diagnosticsEnabled();
         auto trace = [&](const std::string& text) { if (diagnosticsEnabled()) log("[FULL_NPU] graph=" + g.name + " " + text); };
         const auto begin = verbose ? Clock::now() : Clock::time_point{};
@@ -343,14 +426,14 @@ private:
                 modelBytes += size_t(weights.st_size); weightBytes += size_t(weights.st_size);
             }
         } else if (!g.weightFiles.empty()) { error = "External weight directory is missing"; return nullptr; }
-        if (modelBytes > options.residentModelBytes) {
+        if (!options.keepResident && modelBytes > options.residentModelBytes) {
             error = "Offline graph exceeds the configured model-file budget: " + g.path;
             if (verbose) trace("level=error " + error);
             return nullptr;
         }
-        // Reserve room before Build. Keep frequently reused LLM stages/head;
+        // Reserve room before Build in bounded mode. Keep frequently reused LLM stages/head;
         // a pure LRU cache thrashes on a decoder cycle larger than its budget.
-        while (!resident.empty() && (resident.size() >= size_t(effectiveGraphs) ||
+        while (!options.keepResident && !resident.empty() && (resident.size() >= size_t(effectiveGraphs) ||
                residentBytes() + modelBytes > options.residentModelBytes)) {
             evictOne();
         }
@@ -363,6 +446,7 @@ private:
                       (weightEvidence.empty() ? "" : " " + weightEvidence));
             }
         };
+#ifndef KIRIN_NNRT_ONLY
         auto compatibility = HMS_HiAICompatibility_CheckFromFile(g.path.c_str());
         if (compatibility != HIAI_COMPATIBILITY_COMPATIBLE) {
             error = "Offline graph incompatible with this device: " + g.name +
@@ -370,6 +454,7 @@ private:
             traceLoadFailure();
             return nullptr;
         }
+#endif
         size_t deviceId = 0; bool selected = false; const size_t* ids = nullptr; uint32_t count = 0;
         if (OH_NNDevice_GetAllDevicesID(&ids, &count) == OH_NN_SUCCESS && ids)
             for (uint32_t i = 0; i < count; ++i) {
@@ -379,12 +464,33 @@ private:
                 }
             }
         if (!selected) { error = "HIAI_F NPU device not found"; return nullptr; }
-        OH_NNCompilation* compilation = OH_NNCompilation_ConstructWithOfflineModelFile(g.path.c_str());
+        OH_NNCompilation* compilation = nullptr;
+#ifdef KIRIN_NNRT_ONLY
+        const std::string source = buffer ? "buffer" : "file";
+        if (verbose) {
+            trace("level=prepare source=" + source + " device=HIAI_F device_id=" + std::to_string(deviceId) +
+                  " bytes=" + std::to_string(modelBytes) + " resident=" + std::to_string(residentBeforeLoad) +
+                  " resident_file_bytes=" + std::to_string(residentBytes()));
+        }
+        OfflineBuffer mapping;
+        if (buffer) {
+            if (!mapping.map(g.path, modelBytes)) {
+                error = "cannot map offline model: " + g.name;
+                traceLoadFailure();
+                return nullptr;
+            }
+            compilation = OH_NNCompilation_ConstructWithOfflineModelBuffer(mapping.data, mapping.size);
+        } else
+#endif
+        {
+            compilation = OH_NNCompilation_ConstructWithOfflineModelFile(g.path.c_str());
+        }
         if (!compilation) { error = "Cannot construct offline model: " + g.name; return nullptr; }
         const char* step = "OH_NNCompilation_SetDevice";
         auto ret = OH_NNCompilation_SetDevice(compilation, deviceId);
         double buildMs = 0, weightMs = 0;
         auto bandRet = OH_NN_SUCCESS;
+#ifndef KIRIN_NNRT_ONLY
         HiAI_ExecuteDevice order[] = {HiAI_ExecuteDevice::HIAI_EXECUTE_DEVICE_NPU};
         if (ret == OH_NN_SUCCESS) {
             step = "HMS_HiAIOptions_SetModelDeviceOrder";
@@ -394,10 +500,13 @@ private:
             step = "HMS_HiAIOptions_SetFallbackMode";
             ret = HMS_HiAIOptions_SetFallbackMode(compilation, HIAI_FALLBACK_DISABLED);
         }
+#endif
         if (ret == OH_NN_SUCCESS) {
+#ifndef KIRIN_NNRT_ONLY
             // Match the existing working ViT executor. Bandwidth preference is
             // advisory there too; it must not replace a Build failure/success.
             bandRet = HMS_HiAIOptions_SetBandMode(compilation, HIAI_BANDMODE_NORMAL);
+#endif
             step = "OH_NNCompilation_Build";
             const auto buildBegin = verbose ? Clock::now() : Clock::time_point{};
             ret = OH_NNCompilation_Build(compilation);
@@ -408,7 +517,7 @@ private:
             OH_NNCompilation_Destroy(&compilation);
             if (std::string(step) == "OH_NNCompilation_Build" &&
                 (ret == OH_NN_FAILED || ret == OH_NN_MEMORY_ERROR) && backoff(g, error)) {
-                error.clear(); return load(g, error, cacheKv);
+                error.clear(); return loadOnce(g, error, cacheKv, buffer);
             }
             traceLoadFailure();
             return nullptr;
@@ -421,8 +530,14 @@ private:
         else OH_NNCompilation_Destroy(&compilation);
         if (!device->executor) {
             error = "step=OH_NNExecutor_Construct result=nullptr path=" + g.path;
+#ifdef KIRIN_NNRT_ONLY
+            error += " source=" + source + " build=ok resident=" + std::to_string(residentBeforeLoad);
+            if (verbose) trace("level=construct_failed source=" + source + " build=ok build_ms=" +
+                               std::to_string(buildMs) + " executor_construct_ms=" + std::to_string(executorMs) +
+                               " resident=" + std::to_string(residentBeforeLoad) + resourceSnapshot());
+#endif
             device.reset();
-            if (backoff(g, error)) { error.clear(); return load(g, error, cacheKv); }
+            if (backoff(g, error)) { error.clear(); return loadOnce(g, error, cacheKv, buffer); }
             traceLoadFailure();
             return nullptr;
         }
@@ -434,7 +549,7 @@ private:
                 error = "step=HMS_HiAIExecutor_InitWeights ret=" + returnCode(ret) + " directory=" + g.weightDir;
                 device.reset();
                 if ((ret == OH_NN_MEMORY_ERROR || ret == OH_NN_FAILED) && backoff(g, error)) {
-                    error.clear(); return load(g, error, cacheKv);
+                    error.clear(); return loadOnce(g, error, cacheKv, buffer);
                 }
                 traceLoadFailure();
                 return nullptr;
@@ -501,8 +616,14 @@ private:
                 if (desc) OH_NNTensorDesc_Destroy(&desc);
                 if (!valid || !tensor.storage || !tensor.storage->handle) {
                     error = "Invalid device tensor descriptor/allocation";
+#ifdef KIRIN_NNRT_ONLY
+                    error += std::string(" step=") + (valid ? "OH_NNTensor_Create" : "descriptor") +
+                             " port=" + std::to_string(i) + (input ? " input" : " output") +
+                             " bytes=" + std::to_string(bytes);
+                    traceLoadFailure();
+#endif
                     device.reset();
-                    if (valid && backoff(g, error)) { error.clear(); return load(g, error, cacheKv); }
+                    if (valid && backoff(g, error)) { error.clear(); return loadOnce(g, error, cacheKv, buffer); }
                     return nullptr;
                 }
                 tensor.bytes = bytes; tensors.push_back(tensor);
@@ -525,11 +646,17 @@ private:
             return nullptr;
         }
         if (verbose && diagnosticsEnabled()) {
-            trace("level=graph_ready cpu_fallback=disabled load_ms=" + std::to_string(elapsedMs(begin)) +
+#ifdef KIRIN_NNRT_ONLY
+            const std::string ready = "level=graph_ready source=" + source + " build=ok executor=ok";
+#else
+            const std::string ready = "level=graph_ready cpu_fallback=disabled";
+#endif
+            trace(ready + " load_ms=" + std::to_string(elapsedMs(begin)) +
                   " build_ms=" + std::to_string(buildMs) + " executor_construct_ms=" + std::to_string(executorMs) +
                   " init_weights_ms=" + std::to_string(weightMs) + " prepare_tensors_ms=" + std::to_string(elapsedMs(tensorsBegin)) +
                   " file_bytes=" + std::to_string(fileInfo.st_size) + " external_weight_bytes=" + std::to_string(weightBytes) +
-                  " resident_models=" + std::to_string(residentBeforeLoad) + " effective_max_graphs=" + std::to_string(effectiveGraphs) +
+                  " resident_models=" + std::to_string(residentBeforeLoad) +
+                  (options.keepResident ? " policy=keep_until_unload" : " effective_max_graphs=" + std::to_string(effectiveGraphs)) +
                   " incremental_input_bytes=" + std::to_string(incrementalKvBytes) + " persistent_pool_bytes=" + std::to_string(kvBytes) +
                   " unknown_kv_formats=" + std::to_string(unknownKvFormats) +
                   (bandRet != OH_NN_SUCCESS ? " band_mode_ret=" + returnCode(bandRet) : "") +

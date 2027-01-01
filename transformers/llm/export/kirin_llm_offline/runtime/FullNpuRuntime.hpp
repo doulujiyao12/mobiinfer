@@ -38,6 +38,9 @@ struct BackendOptions {
     size_t residentModelBytes = size_t(640) << 20;
     size_t persistentKvBytes = size_t(192) << 20;
     bool incrementalKv = true;
+    // For embedded PC graphs, retain all successful loads across phase boundaries.
+    // Explicit release, reconfiguration and destruction still free the entire set.
+    bool keepResident = false;
 };
 
 // Optional caller policy; zero keeps the model package's value. KV is separate.
