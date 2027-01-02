@@ -26,7 +26,7 @@ import qwen35_paged
 sys.path.insert(0, str(Path(__file__).resolve().parent / "x90_ops"))
 from omc import project, run, configure_linker
 from reference import quantize, pack
-from norm import NORMS, compiled_norms, fuse_norms
+from norm import NORMS, compiled_norms, fuse_norms, normalize_before_query_slice, validate_norm_dispatch
 from verify import SDK, HEADERS
 
 OPS = Path(__file__).resolve().parent / "x90_ops"
@@ -257,6 +257,8 @@ def compile_graph(root, sdk, headers, *, compact_build=None, io_options=(), bits
     parts = re.findall(r"partition type NPU:(\d+), CPU:(\d+), GPU:(\d+), ISP:(\d+)", text)
     if set(parts) != {("1", "0", "0", "0")} or "OMG generate offline model success" not in text:
         raise ValueError(f"Not a single NPU partition in {log}")
+    if norms:
+        validate_norm_dispatch(folder)
     print("Compiled", root.name, flush=True)
 
 
@@ -308,6 +310,7 @@ def lower(root, device, bits=8):
     matrices = lowerer.convert()
     if device and bits == 16:
         fuse_norms(lowerer.model.graph)
+        normalize_before_query_slice(lowerer.model.graph)
     path = root / ("model.onnx" if device else "host.onnx")
     onnx.save(lowerer.model, path)
     audit = json.dumps(matrices, indent=2)
@@ -337,6 +340,7 @@ def audit(root, sdk, device, bits=8):
     expected = "X90W4Embedding" if embedding else f"X90W4A{bits}"
     operators = {n.op_type for n in graph.node if n.op_type.startswith("X90")}
     if bits == 16 and operators.intersection(NORMS):
+        validate_norm_dispatch(folder)
         checked = set()
         for norm, _, _, obj in compiled_norms(folder):
             asm = subprocess.check_output([sdk / "tools/bisheng_compiler/bin/llvm-objdump", "-d", obj], text=True)

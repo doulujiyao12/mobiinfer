@@ -179,7 +179,15 @@ public:
             }
         }
         if (!ok) {
-            if (executorConstructionFailed(error))
+            const bool runFailure = error.find("step=OH_NNExecutor_RunSync ") == 0;
+            if (runFailure) {
+                const auto now = std::chrono::system_clock::now().time_since_epoch();
+                error += " call_ms=" + std::to_string(std::chrono::duration<double, std::milli>(
+                             std::chrono::steady_clock::now() - start).count()) +
+                         " unix_ms=" + std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(now).count());
+            }
+            if (executorConstructionFailed(error) ||
+                (runFailure && !testing && quality.enabled && PcControls::field(error, "ret") == "OH_NN_FAILED(1)"))
                 rejected = g.name.find("llm_decode_") == 0 ? g.name.substr(11) : g.name;
             diagnostic = g.name + " " + error;
             trace("graph_failed=" + diagnostic);
@@ -303,7 +311,7 @@ struct Session {
             std::string error;
             if (device.probe(graph, error)) {
                 prefillTile = rows;
-                trace("preflight=ok prefill_rows=" + std::to_string(rows));
+                trace("preflight=ok scope=construct_only prefill_rows=" + std::to_string(rows));
                 return true;
             }
             if (!executorConstructionFailed(error)) {
@@ -325,7 +333,7 @@ struct Session {
 #ifdef __OHOS__
         // This summary has graph IDs, SDK status and counters only. Emit it
         // even when the app's optional stderr capture is off.
-        OH_LOG_Print(LOG_APP, LOG_ERROR, 0x0000, "MobiPcNpu", "x90-resident-v7 %{public}s", message.c_str());
+        OH_LOG_Print(LOG_APP, LOG_ERROR, 0x0000, "MobiPcNpu", "x90-resident-v8 %{public}s", message.c_str());
 #endif
         return false;
     }
@@ -333,7 +341,7 @@ struct Session {
     bool load(const std::string& config, std::string& message) {
         unload();
         const auto now = std::chrono::system_clock::now().time_since_epoch();
-        trace("load runtime=x90-resident-v7 policy=keep_until_unload unix_ms=" +
+        trace("load runtime=x90-resident-v8 policy=keep_until_unload unix_ms=" +
               std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(now).count()));
         auto slash = config.rfind('/');
         if (slash == std::string::npos || config.substr(slash) != "/config.json") {
@@ -570,7 +578,7 @@ struct Session {
                 failed.size() == 3 && failed[1] >= '0' && failed[1] <= '5' && (failed[2] == 'a' || failed[2] == 'b');
             const char family = tile == X90W4::kTile ? 'p' : tile == 4 ? 'v' : 'd';
             if (generated || mode == "greedy" || !target || failed.front() != family ||
-                (tile == 1 && device.quality.failed)) {
+                (tile == 1 && PcControls::field(device.diagnostic, "step") != "OH_NNExecutor_Construct")) {
                 answer =
                     device.diagnostic.empty() ? "graph execution failed or model ports mismatch" : device.diagnostic;
                 if (!tried.empty())
@@ -584,7 +592,8 @@ struct Session {
                 return false;
             }
             tile = tile == X90W4::kTile && !device.quality.failed ? 4 : 1;
-            trace("retry failed=" + failed + " next_prefill_rows=" + std::to_string(tile));
+            trace("retry failed=" + failed + " next_prefill_rows=" + std::to_string(tile) +
+                  " reason=" + PcControls::stage(device.diagnostic));
         }
         flush(true);
         progress("complete");
@@ -631,6 +640,8 @@ int execute(const MobiRequestV1* r) {
     requests().running = true;
     std::string answer;
     bool ok = s.infer(*r, std::string(r->input.bytes ? r->input.bytes : "", r->input.length), answer);
+    if (r->operation == MOBI_LOAD)
+        trace(ok ? "load_result=ok execution=pending" : "load_result=failed reason={" + answer + "}");
     if (!ok)
         answer = "error: PC-NPU: " + answer;
     r->result(r->context, answer.data(), answer.size());

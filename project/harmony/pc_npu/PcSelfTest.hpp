@@ -19,10 +19,16 @@ bool Session::selfTest(const MobiRequestV1& r, std::string& report) {
     auto failure = [&]() {
         if (device.diagnostic.empty())
             return std::string(" step=ports_or_nonfinite");
-        return " graph=" + device.diagnostic.substr(0, device.diagnostic.find(' ')) +
-               " step=" + PcControls::stage(device.diagnostic);
+        std::string detail = " graph=" + device.diagnostic.substr(0, device.diagnostic.find(' ')) +
+                             " step=" + PcControls::stage(device.diagnostic);
+        for (const char* key : {"call_ms", "unix_ms", "resident", "VmRSS_kib", "MemAvailable_kib", "CmaFree_kib"}) {
+            const auto value = PcControls::field(device.diagnostic, key);
+            if (!value.empty())
+                detail += " " + std::string(key) + "=" + value;
+        }
+        return detail;
     };
-    line("runtime=x90-resident-v7 activation=" + std::string(useW4A16 ? "w4a16" : "w4a8") + " decode=" + mode +
+    line("runtime=x90-resident-v8 activation=" + std::string(useW4A16 ? "w4a16" : "w4a8") + " decode=" + mode +
          " prefill_rows=" + std::to_string(prefillTile) + " policy=keep_until_unload");
     const std::vector<int> ids{248045, 846,   198, 144810, 10992, 248046, 198,
                                248045, 74455, 198, 248068, 271,   248069, 271};
@@ -34,6 +40,7 @@ bool Session::selfTest(const MobiRequestV1& r, std::string& report) {
     // Golden greedy tokens from the matching exported W4A16 host graphs.
     const std::vector<int> baseline{109266, 6115, 103724, 332, 48, 16451, 18, 13};
     line("reference_ids=109266,6115,103724,332,48,16451,18,13");
+    bool runFailed = false;
     auto test = [&](const char* name, const char* decode, int width, int count, bool verbose) {
         if (device.stopped())
             return;
@@ -59,8 +66,10 @@ bool Session::selfTest(const MobiRequestV1& r, std::string& report) {
             report += device.evidence;
         }
         std::string detail;
-        if (!ok)
+        if (!ok) {
             detail += failure();
+            runFailed |= device.diagnostic.find("step=OH_NNExecutor_RunSync ") != std::string::npos;
+        }
         if (q.failed) {
             const size_t mismatch = device.evidence.find("quality=mismatch");
             const auto start = device.evidence.rfind("graph=", mismatch);
@@ -96,6 +105,37 @@ bool Session::selfTest(const MobiRequestV1& r, std::string& report) {
     // MTP keeps the same resident graph keys. Limit 1 prevents drafting.
     test("verify_prefill", "mtp", 4, 1, true);
     device.quality.begin(false, {});
+
+    // Distinguish the FFN half, draft KV-only path and draft query path
+    // without depending on the failed front graph or replaying user inputs.
+    if (useW4A16 && runFailed) {
+        for (const char* key : {"p0b", "mp", "ma"}) {
+            if (device.stopped())
+                break;
+            device.beginAttempt();
+            Graph graph;
+            Buffers in, out;
+            const auto begin = Clock::now();
+            bool ok = loadGraph(root, key, graph, true);
+            for (const auto& port : graph.inputs) {
+                if (!ok || port.dtype != DType::F32) {
+                    ok = false;
+                    break;
+                }
+                in.emplace_back(port.elements(), 0.f);
+                auto& data = in.back();
+                if (port.name == "cosine" || port.name == "gate") {
+                    std::fill(data.begin(), data.end(), port.name == "cosine" ? 1.f : .5f);
+                } else if (port.name != "sine") {
+                    for (size_t i = 0; i < data.size(); ++i)
+                        data[i] = (int(i % 17) - 8) / 256.f;
+                }
+            }
+            ok = ok && run(device, graph, in, out) && !out.empty();
+            check(ok, std::string("isolated_") + key,
+                  (ok ? " result=run_finite" : failure()) + " ms=" + std::to_string(ms(begin)));
+        }
+    }
 
 #ifdef KIRIN_X90_PROBES
     if (useW4A16 && !device.stopped()) {

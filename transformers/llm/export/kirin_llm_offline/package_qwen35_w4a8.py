@@ -64,6 +64,9 @@ def inspect_graph(root, name):
     graph = root / name
     device = root / "device" / name
     log = (graph / "build/omg.log").read_text(errors="replace")
+    if "X90_NORM " in log:
+        from x90_ops.norm import validate_norm_dispatch
+        validate_norm_dispatch(graph / "build")
     parts = re.findall(r"partition type NPU:(\d+), CPU:(\d+), GPU:(\d+), ISP:(\d+)", log)
     if set(parts) != {("1", "0", "0", "0")} or "OMG generate offline model success" not in log:
         raise ValueError(f"{name} is not a single NPU partition")

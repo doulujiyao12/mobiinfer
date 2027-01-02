@@ -35,6 +35,8 @@ def gaps(spans, length):
 
 
 def record(src, old, new):
+    if b"x90_rms_norm__kernel0" in new:
+        raise ValueError(f"{src.name}: rebuild the W4A16 graph with named RMS kernels before repacking")
     start, size = weight_range(old)
     prefix, length = weight_range(new)
     weights = old[start:start + size]

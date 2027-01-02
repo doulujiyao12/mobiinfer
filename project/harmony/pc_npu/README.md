@@ -4,7 +4,7 @@ The PC plugin shares the phone SDK v1 request layout and provides its own entry 
 
 ## Build and stage
 
-From the engine repository root, set `OH` to the OpenHarmony native SDK, `APP` to the app root and `OUT` to a writable staging directory. The device directory must come from the paged X90 export described in `QWEN35_PAGED.md`. The package directory must be new. For v7, prepare `X90_W4A16_PATH`, `X90_PREFIX_PATH` and `X90_CONTROLS` as described below before running build.sh. A build without the upgrade still supports standalone W4A16 models. It runs old W4A8 packages at their original precision.
+From the engine repository root, set `OH` to the OpenHarmony native SDK, `APP` to the app root and `OUT` to a writable staging directory. The device directory must come from the paged X90 export described in `QWEN35_PAGED.md`. The package directory must be new. For v8, prepare `X90_W4A16_PATH`, `X90_PREFIX_PATH` and `X90_CONTROLS` as described below before running build.sh. A build without the upgrade still supports standalone W4A16 models. It runs old W4A8 packages at their original precision.
 
 ```sh
 export OUT="$(mktemp -d)"
@@ -17,9 +17,15 @@ python "$EXPORT/package_pc_npu.py" "$PAGED/device" "$OUT/model" --model "$QWEN35
 
 The staging script verifies graph asset digests and generates the app config and binary tokenizer. The app still downloads the [original W4A8 package](https://www.modelscope.cn/models/fengerhu1/Qwen3.5-2B-X90-W4A8-Paged). Keep that release intact. Standalone W4A16 packages use `kirin_x90_paged_w4a16_v1` and load directly.
 
-## X90 resident v7
+## X90 resident v8
 
 For the original ModelScope W4A8 download, update the plugin and keep the downloaded files. Rebuild the embedded upgrade with `package_x90_w4a16.py`. Its `X90A2` span table accounts for changed constant offsets after device normalization fusion. Both builds reject obsolete `X90A1` blobs. A standalone W4A16 package uses its own kernels, so regenerate that package to get the fix if the log says `weights=direct`.
+
+Regenerate the v8 upgrade even if the old table already says `X90A2`. In v7, OMG reported missing input descriptors and empty kernel names for query RMSNorm in the 18 front graphs and the draft query graph. v8 normalizes independent 256-wide rows before selecting Q. The gate keeps its original values. The exporter and packaging checks reject the affected output.
+
+`preflight=ok scope=construct_only` and `load_result=ok execution=pending` confirm initialization. Check `level=run_ok` for execution. If loading itself fails, copy `load_result=failed` and the preceding lines. For `OH_NNExecutor_RunSync` failures, correlate `unix_ms` with NNRT and HiAI logs. `call_ms` covers the backend call including any first-use preparation.
+
+On `OH_NN_FAILED(1)` during W4A16 prefill, a normal request may retry the matching target graph family at 4 and then 1 row with fresh request state. It keeps resident graphs and never retries after emitting a token. Self-test preserves each failing width. After a RunSync failure, `isolated_p0b`, `isolated_mp` and `isolated_ma` check execution and finite results on synthetic input for the FFN half, draft KV path and draft query path respectively. These three checks do not establish numerical accuracy.
 
 W4A16 now streams packed weight chunks directly from GM to UB at every row count. The new X90 normalization kernels use FP32 reductions for RMSNorm, unit normalization and centered visual LayerNorm. The host reference, prefix fixture and acceptance thresholds are unchanged. See [X90 device evidence and simulator checks](../../../transformers/llm/export/kirin_llm_offline/x90_ops/ASCENDC_RSI.md).
 

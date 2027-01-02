@@ -10,7 +10,7 @@ NORMS = ("X90RmsNorm", "X90UnitNorm", "X90LayerNorm")
 
 def compiled_norms(folder):
     # OMG sometimes emits the default name (x90_rms_norm) instead of te_*.
-    log = (folder / "omg.log").read_text()
+    log = (folder / "omg.log").read_text(errors="replace")
     for kind, rows, width, name in sorted(set(re.findall(r"X90_NORM (\w+) (\d+) (\d+) (\w+)", log))):
         yield kind, int(rows), int(width), folder / "kernel_meta" / (name + ".o")
 
@@ -81,3 +81,66 @@ def fuse_norms(graph):
             if graph.initializer[i].name not in used:
                 del graph.initializer[i]
     return len(replace)
+
+
+def normalize_before_query_slice(graph):
+    """Give the RMS kernel dense 256-wide rows, preserving the original gate."""
+    nodes = {v: n for n in graph.node for v in n.output}
+    uses = Counter(v for n in graph.node for v in n.input)
+    uses.update(t.name for t in graph.output)
+    params = {t.name: nh.to_array(t) for t in graph.initializer if np.prod(t.dims) <= 8}
+    remove, after = set(), {}
+    for op in graph.node:
+        if op.op_type != "X90RmsNorm":
+            continue
+        cast = nodes[op.input[0]]
+        flat = nodes[cast.input[0]]
+        query = nodes.get(flat.input[0])
+        if query is None or query.op_type != "Slice":
+            continue
+        heads = nodes[query.input[0]]
+        dims = params.get(heads.input[1]) if heads.op_type == "Reshape" else None
+        out, = [n for n in graph.node if op.output[0] in n.input]
+        if (dims is None or dims.shape != (3,) or list(dims[1:]) != [8, 512]
+                or len(query.input) != 4 or not all(np.array_equal(params.get(k), [v])
+                                                     for k, v in zip(query.input[1:], (0, 256, -1)))
+                or flat.op_type != "Reshape" or not np.array_equal(params.get(flat.input[1]), [-1, 256])
+                or cast.op_type != "Cast" or out.op_type != "Cast"
+                or any(uses[n.output[0]] != 1 for n in (query, flat, cast, op))):
+            raise ValueError(f"Unexpected sliced RMS input at {op.name}")
+
+        # A direct Slice -> Reshape -> custom op gives OMG an empty kernel
+        # name. Normalize Q and gate as separate rows, select only normalized Q.
+        # The sibling gate slice still consumes the unmodified projection.
+        flat.input[0] = heads.output[0]
+        remove.add(query.output[0])
+        result = out.output[0]
+        out.output[0] = op.name + "_pairs"
+        query.input[0] = op.name + "_heads"
+        after[out.output[0]] = [
+            h.make_node("Reshape", [out.output[0], heads.input[1]], [query.input[0]], name=op.name + "_restore"),
+            query,
+            h.make_node("Reshape", [query.output[0], flat.input[1]], [result], name=op.name + "_query"),
+        ]
+    if after:
+        new = []
+        for node in graph.node:
+            if node.output[0] not in remove:
+                new.append(node)
+                new.extend(after.get(node.output[0], ()))
+        del graph.node[:]
+        graph.node.extend(new)
+    return len(after)
+
+
+def validate_norm_dispatch(folder):
+    # OMG can report success and include a valid standalone ELF even when
+    # the graph task has no kernel name. Check dispatch before packaging.
+    log = (folder / "omg.log").read_text(errors="replace")
+    failed = re.search(r"(?:node=\[x90_norm_\d+\], kernel=\[\]|Node\[x90_norm_\d+\] input name num:"
+                       r"|Failed to get input desc json of op\[x90_norm_\d+\])", log)
+    if failed:
+        raise ValueError(f"Invalid X90 normalization dispatch in {folder}: {failed[0]}")
+    for kind, _, _, binary in compiled_norms(folder):
+        if not binary.stem.startswith("te_" + kind.lower() + "_"):
+            raise ValueError(f"Missing generated name for {kind} in {folder}: {binary.name}")

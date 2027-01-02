@@ -21,7 +21,15 @@ public:
     bool isResident(const std::string& name) const override { return cached.count(name) != 0; }
     bool probe(const Graph& g, std::string& error) override { return available(g, error) && replay.probe(g, error); }
     bool run(const Graph& g, const std::vector<View>& input, Buffers& output, std::string& error) override {
-        if (!available(g, error) || !replay.run(g, input, output, error))
+        if (!available(g, error))
+            return false;
+        const char* failed = std::getenv("PC_TEST_RUN_FAIL");
+        const auto key = g.name.find("llm_decode_") == 0 ? g.name.substr(11) : g.name;
+        if (failed && (std::string(",") + failed + ",").find("," + key + ",") != std::string::npos) {
+            error = "step=OH_NNExecutor_RunSync ret=OH_NN_FAILED(1) resident=" + std::to_string(cached.size());
+            return false;
+        }
+        if (!replay.run(g, input, output, error))
             return false;
         const char* corrupt = std::getenv("PC_TEST_CORRUPT");
         if (corrupt && g.name == corrupt)
@@ -88,9 +96,12 @@ extern "C" int pc_test(const char* config, const char* text, int limit, Forward 
             return 7;
         printf("%s", response.result.c_str());
         api->unload();
-        return response.result.find(std::getenv("PC_TEST_CORRUPT") ? "status=FAIL" : "status=PASS") == std::string::npos
-                   ? 8
-                   : 0;
+        const bool failed = std::getenv("PC_TEST_CORRUPT") || std::getenv("PC_TEST_RUN_FAIL");
+        if (std::getenv("PC_TEST_RUN_FAIL") &&
+            (response.result.find("step=OH_NNExecutor_RunSync/OH_NN_FAILED(1) call_ms=") == std::string::npos ||
+             response.result.find("case=isolated_ma ok result=run_finite") == std::string::npos))
+            return 9;
+        return response.result.find(failed ? "status=FAIL" : "status=PASS") == std::string::npos ? 8 : 0;
     }
     r.operation = MOBI_CHAT;
     r.input = {text, strlen(text)};

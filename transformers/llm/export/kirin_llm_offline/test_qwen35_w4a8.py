@@ -1,6 +1,8 @@
 """Small host tests. No NPU, pretrained checkpoint or CANN installation needed."""
 
+import tempfile
 import unittest
+from pathlib import Path
 
 import torch
 import numpy as np
@@ -10,6 +12,7 @@ from onnx import helper as h, numpy_helper as nh
 from qwen35_blocks import phase_mask
 from qwen35_paged import page_sample
 from qwen35_w4a8 import Lower, fuse_norms
+from norm import normalize_before_query_slice, validate_norm_dispatch
 from reference import golden, pack, quantize
 from package_qwen35_w4a8 import activation_bits
 from package_x90_w4a16 import reorder
@@ -60,6 +63,53 @@ class TestNormalization(unittest.TestCase):
                 self.assertEqual(graph.node[0].input[0], "input")
                 self.assertEqual(graph.node[-1].output[0], "output")
                 self.assertEqual([p.name for p in graph.initializer], ["shape"])
+
+    def test_query_norm_uses_dense_rows_and_raw_gate(self):
+        for rows in (1, 4, 16):
+            with self.subTest(rows=rows):
+                graph = self.graph(256)
+                graph.input[0].CopyFrom(h.make_tensor_value_info("input", 1, [rows, 4096]))
+                graph.output[0].CopyFrom(h.make_tensor_value_info("output", 1, [rows * 8, 256]))
+                graph.output.append(h.make_tensor_value_info("gate", 1, [rows, 8, 256]))
+                for k, v in [("dims", [rows, 8, 512]), ("lo", [0]), ("mid", [256]), ("hi", [512]), ("axis", [-1])]:
+                    graph.initializer.append(nh.from_array(np.array(v, np.int64), k))
+                graph.node[0].input[0] = "query"
+                graph.node.insert(0, h.make_node("Slice", ["pairs", "mid", "hi", "axis"], ["gate"]))
+                graph.node.insert(0, h.make_node("Slice", ["pairs", "lo", "mid", "axis"], ["query"]))
+                graph.node.insert(0, h.make_node("Reshape", ["input", "dims"], ["pairs"]))
+                self.assertEqual(fuse_norms(graph), 1)
+                self.assertEqual(normalize_before_query_slice(graph), 1)
+                self.assertEqual(normalize_before_query_slice(graph), 0)
+                x = np.random.default_rng(17).normal(size=(rows, 4096)).astype(np.float32)
+                pairs = x.reshape(-1, 8, 512)
+                pairs[:, :, 256:] *= 100
+                q = pairs[:, :, :256].reshape(-1, 256).astype(np.float16).astype(np.float32)
+                expected = (q / np.sqrt((q * q).mean(axis=1, keepdims=True) + 1.e-6)).astype(np.float16)
+                # Substitute only the custom op. Execute the actual rewired ONNX edges.
+                values = {"input": x}
+                for node in graph.node:
+                    if node.op_type == "X90RmsNorm":
+                        a = values[node.input[0]].astype(np.float32)
+                        self.assertEqual(a.shape, (rows * 16, 256))
+                        values[node.output[0]] = (a / np.sqrt((a * a).mean(1, keepdims=True) + 1.e-6)).astype(np.float16)
+                    else:
+                        from onnx.reference import ReferenceEvaluator
+                        feed = {v.name: nh.to_array(v) for v in graph.initializer}
+                        feed.update(values)
+                        values[node.output[0]] = ReferenceEvaluator(node).run(None, feed)[0]
+                np.testing.assert_array_equal(values["gate"], pairs[:, :, 256:])
+                np.testing.assert_array_equal(values["output"], expected)
+
+    def test_reject_empty_norm_kernel_despite_omg_success(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "omg.log"
+            for bad in ("node=[x90_norm_16], kernel=[].", "Node[x90_norm_3] input name num: 0",
+                        "X90_NORM X90RmsNorm 8 256 x90_rms_norm"):
+                log.write_text(bad + "\nOMG generate offline model success")
+                with self.assertRaises(ValueError):
+                    validate_norm_dispatch(log.parent)
+            log.write_text("X90_NORM X90RmsNorm 16 256 te_x90rmsnorm_gen_42_1")
+            validate_norm_dispatch(log.parent)
 
     def test_reject_changed_norms(self):
         graph = self.graph(128)
