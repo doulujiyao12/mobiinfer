@@ -12,14 +12,15 @@
 #include <vector>
 
 #ifdef KIRIN_X90_W4A16
-// One metadata span. Prefix "fixture" becomes "FixturE", followed by
-// interleaved 128-byte scale/correction blocks and a new one-byte suffix.
+// X90A2 fixture with interleaved 128-byte scale/correction blocks, a new
+// one-byte gap and a verbatim copy of block 6 before the final period.
 extern "C" const uint8_t x90_w4a16_begin[] = {
-    88, 57, 48, 65, 49, 100, 48, 97, 0, 0, 0, 0, 0, 7, 4, 0, 0, 220, 175,
-    75, 104, 7, 0, 0, 0, 0, 4, 0, 0, 8, 4, 0, 0, 87, 231, 112, 144, 7,
-    0, 0, 0, 1, 0, 0, 0, 16, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0,
-    1, 0, 0, 0, 4, 0, 0, 0, 120, 156, 115, 203, 172, 40, 41, 45, 114, 85, 4,
-    0, 14, 0, 2, 233,
+    88, 57, 48, 65, 50, 100, 48, 97, 0, 0, 0, 0, 0, 7, 4, 0, 0, 220, 175, 75,
+    104, 7, 0, 0, 0, 0, 4, 0, 0, 137, 4, 0, 0, 225, 47, 84, 14, 7, 0, 0,
+    0, 129, 4, 0, 0, 2, 0, 0, 0, 17, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 1, 0, 0, 0, 1, 0, 0, 0, 4, 0, 0, 0, 1, 4, 0, 0, 0, 3, 0,
+    0, 128, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 120, 156, 115, 203, 172, 40, 41,
+    45, 114, 85, 212, 3, 0, 17, 23, 3, 23,
 };
 extern "C" const uint32_t x90_w4a16_length = sizeof(x90_w4a16_begin);
 #endif
@@ -86,9 +87,11 @@ OH_NNCompilation* OH_NNCompilation_ConstructWithOfflineModelFile(const char* pat
 }
 OH_NNCompilation* OH_NNCompilation_ConstructWithOfflineModelBuffer(const void* buffer, size_t n) {
 #ifdef KIRIN_X90_W4A16
-    if (n == 1032) {
+    if (n == 1161) {
         const auto* bytes = static_cast<const uint8_t*>(buffer);
-        assert(!std::memcmp(bytes, "FixturE", 7) && bytes[n - 1] == '!');
+        assert(!std::memcmp(bytes, "FixturE", 7) && bytes[1031] == '!' && bytes[n - 1] == '.');
+        for (int i = 0; i < 128; ++i)
+            assert(bytes[1032 + i] == 6);
         for (int i = 0; i < 1024; ++i)
             assert(bytes[7 + i] == i / 256 + 4 * ((i / 128) % 2));
     } else

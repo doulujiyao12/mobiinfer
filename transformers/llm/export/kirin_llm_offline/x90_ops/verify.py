@@ -41,7 +41,7 @@ def tensor(name, value, output=False):
                 param_type="output" if output else "input", data_file=name + ".bin", data_type="data_file")
 
 
-def simulate(sdk, root, binary, kernel, inputs, n, bits):
+def simulate(sdk, root, binary, kernel, inputs, n, bits, *, normalization=False):
     tools = sdk / "omg/tools"
     sim = tools / "platform/kirinx90/simulator"
     package = tools / "tools_ascendc/package"
@@ -49,6 +49,10 @@ def simulate(sdk, root, binary, kernel, inputs, n, bits):
     asm = subprocess.check_output([compiler / "llvm-objdump", "-d", binary], text=True)
     (root / "kernel.asm").write_text(asm)
     instruction = "MMAD.s8s4" if bits == 8 else "VCVTIF.s42f16"
+    if normalization:
+        if len(inputs) != 1 or inputs[0].size != n:
+            raise ValueError("Row normalization requires a single shape-preserving input")
+        instruction = "VSQRT.f32"
     if instruction not in asm:
         raise RuntimeError(f"Expected {instruction} in {binary}")
     for folder in ["model/conf", "data", "output", "camodel_log"]:
@@ -60,7 +64,8 @@ def simulate(sdk, root, binary, kernel, inputs, n, bits):
         a.tofile(root / "data" / (label + ".bin"))
         spec["inputs"].append(tensor(label, a))
     (root / "case.json").write_text(json.dumps(spec, indent=2))
-    run(["g++", "-std=c++11", "-fPIC", "-shared", HERE / "launch_args.cpp", "-o", "args.so"],
+    run(["g++", "-std=c++11", "-fPIC", "-shared", f"-DX90_ARG_COUNT={2 if normalization else 4}",
+         HERE / "launch_args.cpp", "-o", "args.so"],
         root, os.environ, root / "build.log")
     env = dict(os.environ, CAMODEL_LOG_PATH=str(root / "camodel_log"), ASCEND_SLOG_PRINT_TO_STDOUT="1",
                LD_LIBRARY_PATH=f"{sim}:{tools}/tools_omg/master/lib64:{tools}/platform/kirinx90/lib64")

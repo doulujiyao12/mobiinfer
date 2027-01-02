@@ -133,7 +133,20 @@ struct Check {
                     if (output.size() < 6 || output[5].size() < size_t((offset + 1) * 6144))
                         return false;
                     const auto* qkv = x90_prefix + kRows * kWidth + (start + i) * 6144;
-                    const double e = distance(output[5].data() + offset * 6144, qkv, 6144);
+                    const float* actual = output[5].data() + offset * 6144;
+                    const double e = distance(actual, qkv, 6144);
+                    if (fixture && i == 0) {
+                        // Distinguish uniform amplification from a missing dot product.
+                        double xx = 0., yy = 0., xy = 0.;
+                        for (int j = 0; j < 6144; ++j) {
+                            const double x = actual[j], y = KirinFullNpu::fromHalf(qkv[j]);
+                            xx += x * x;
+                            yy += y * y;
+                            xy += x * y;
+                        }
+                        record += " qkv_norm_ratio=" + std::to_string(std::sqrt(xx / std::max(1e-16, yy))) +
+                                  " qkv_cos=" + std::to_string(xy / std::sqrt(std::max(1e-32, xx * yy)));
+                    }
                     if (!std::isfinite(e))
                         return metric(record, "qkv_l2", e, 0.1);
                     projection = std::max(projection, e);

@@ -45,7 +45,7 @@ def isolate(sdk, headers, root):
     return platform, hiai, package, env
 
 
-def mobile_host(sdk, headers, host, plugin, platform, hiai, package, root, build):
+def mobile_host(sdk, headers, sources, platform, hiai, package, root, build):
     # The mobile opbuild and OMG share libai_register's tiling registry.
     # CANN 9.2's inline StructSizeInfoBase uses a different map/key type.
     # Preinclude only the mobile registry header. Never add the old include
@@ -61,7 +61,7 @@ def mobile_host(sdk, headers, host, plugin, platform, hiai, package, root, build
     library = platform / "lib64/libcustom_op.so"
     with (root / "project.log").open("a") as log:
         print(f"cann={sdk} host={inc} mobile_tiling={mobile.resolve()} opbuild={package / 'opbuild'}", file=log)
-    build("g++", "-std=c++17", "-O2", "-shared", "-fPIC", "-include", mobile, host, plugin,
+    build("g++", "-std=c++17", "-O2", "-shared", "-fPIC", "-include", mobile, *sources,
           *(f"-I{inc / sub}" for sub in dirs),
           "-L", hiai / "lib64", "-lai_register", "-lgraph_host", "-ltiling_api", "-lplatform", "-o", library)
     auto = root / "autogen"
@@ -74,22 +74,32 @@ def descriptor(name, dtype):
     return dict(name=name, param_type="required", format=["ND"], type=[dtype])
 
 
-def project(sdk, headers, root, bits, m, k, n, embedding=False):
+def project(sdk, headers, root, bits, m, k, n, embedding=False, norms=()):
     platform, hiai, package, env = isolate(sdk, headers, root)
     op = "X90W4Embedding" if embedding else f"X90W4A{bits}"
     spec = dict(op=op, input_desc=[descriptor("x", "int32" if embedding else "fp16"), descriptor("w", "uint8"), descriptor("meta", "fp16")],
                 output_desc=[descriptor("y", "fp16")])
-    (root / "spec.json").write_text(json.dumps([spec], indent=2))
+    specs = [spec] + [dict(op=norm, input_desc=[descriptor("x", "fp16")],
+                           output_desc=[descriptor("y", "fp16")]) for norm in norms]
+    (root / "spec.json").write_text(json.dumps(specs, indent=2))
     log = root / "project.log"
 
     def build(*cmd):
         run(cmd, root, env, log)
 
-    build(sys.executable, package / "msopgen", "gen", "-i", "spec.json", "-f", "onnx", "-c", "ai_core-kirinx90",
-          "-out", "project", "-lan", "cpp")
+    # The mobile msopgen asks for interactive selection on multi-op input.
+    # Generate each entry separately, then register them in a single library.
+    hosts, plugins = [], []
+    for spec in specs:
+        directory = "project" if spec["op"] == op else "project_" + spec["op"]
+        filename = directory + ".json"
+        (root / filename).write_text(json.dumps([spec]))
+        build(sys.executable, package / "msopgen", "gen", "-i", filename, "-f", "onnx", "-c", "ai_core-kirinx90",
+              "-out", directory, "-lan", "cpp")
+        hosts.extend((root / directory / "op_host").glob("*.cpp"))
+        plugins.extend((root / directory / "framework/onnx_plugin").glob("*plugin.cc"))
     src = root / "project"
-    host = next((src / "op_host").glob("*.cpp"))
-    plugin = next((src / "framework/onnx_plugin").glob("*plugin.cc"))
+    host, = [p for p in hosts if f"OP_ADD({op})" in p.read_text()]
     text = host.read_text()
     original = "*y_shape = *x1_shape;"
     if text.count(original) != 1:
@@ -129,7 +139,7 @@ def project(sdk, headers, root, bits, m, k, n, embedding=False):
     *y_shape = *x1_shape;
     y_shape->SetDim(1, bytes / width * 2);"""
     host.write_text(text.replace(original, guard))
-    auto = mobile_host(sdk, headers, host, plugin, platform, hiai, package, root, build)
+    auto = mobile_host(sdk, headers, hosts + plugins, platform, hiai, package, root, build)
     ini = auto / "aic-kirinx90-ops-info.ini"
     config = platform / "config"
     util = src / "cmake/util"
@@ -137,8 +147,6 @@ def project(sdk, headers, root, bits, m, k, n, embedding=False):
     build(sys.executable, util / "parse_ini_to_json.py", ini, config / "aic-kirinx90-ops-info.json")
     parsed = configparser.ConfigParser()
     parsed.read(ini)
-    name = parsed[op]["opFile.value"]
-    interface = parsed[op]["opInterface.value"]
     impl = platform / "ops/impl/custom"
     impl.mkdir(exist_ok=True)
     shutil.copyfile(auto / "op_proto.h", impl / "op_proto.h")
@@ -147,7 +155,18 @@ def project(sdk, headers, root, bits, m, k, n, embedding=False):
     # kernel_operator.h supplies both workspace functions it references.
     (impl / "inner_interface").mkdir()
     (impl / "inner_interface/inner_kernel_operator_intf.h").write_text('#include "kernel_operator.h"\n')
-    source = (root / ("embedding.cpp" if embedding else "linear.cpp")).read_text()
+    for kind in [op, *norms]:
+        write_kernel(root, impl, parsed, kind, bits, m, k, n, embedding, kind in norms)
+    build(sys.executable, util / "ascendc_impl_build.py", ini, "", "", impl, impl, auto)
+    for kind in [op, *norms]:
+        write_adapter(impl, parsed[kind]["opFile.value"], kind, kind in norms, m is None and not embedding)
+    return op, hiai / "omg", env
+
+
+def write_kernel(root, impl, parsed, op, bits, m, k, n, embedding, norm):
+    name = parsed[op]["opFile.value"]
+    interface = parsed[op]["opInterface.value"]
+    source = (root / ("norm.cpp" if norm else "embedding.cpp" if embedding else "linear.cpp")).read_text()
     defines = "" if m is None else f"#define X90_M {m}\n#define X90_K {k}\n#define X90_N {n}"
     (impl / f"{name}.cpp").write_text(f"""#include "kernel_operator.h"
 #define X90_BITS {bits}
@@ -155,12 +174,24 @@ def project(sdk, headers, root, bits, m, k, n, embedding=False):
 #define X90_OMC_ENTRY {interface}
 {source}
 """)
-    build(sys.executable, util / "ascendc_impl_build.py", ini, "", "", impl, impl, auto)
+
+
+def write_adapter(impl, name, op, norm, dynamic):
     adapter = (impl / "dynamic" / f"{name}.py").read_text()
     include = '    options.append("-I" + tikcpp_path)'
     if adapter.count(include) != 1:
         raise RuntimeError("Unexpected msopgen adapter")
-    if m is None and not embedding:
+    if norm:
+        options = f"""    rows, width = (int(v) for v in __inputs__[0]["shape"])
+    if rows <= 0 or width not in (128, 256, 1024, 2048):
+        raise ValueError("Unsupported X90 norm shape")
+    batch = next(x for x in (16, 8, 4, 2, 1) if rows % x == 0 and x * width <= 16384)
+    options.extend([f"-DX90_WIDTH={{width}}", f"-DX90_ROWS={{rows}}", f"-DX90_BATCH={{batch}}",
+                    "-DX90_CENTER={int(op == 'X90LayerNorm')}", "-DX90_UNIT={int(op == 'X90UnitNorm')}"])
+    print("X90_NORM", "{op}", rows, width, kernel_name)
+"""
+        adapter = adapter.replace(include, options + include)
+    elif dynamic:
         options = """    rows, width = (int(v) for v in __inputs__[0]["shape"])
     n = 2 * int(__inputs__[1]["shape"][0]) // width
     options.extend([f"-DX90_M={min(8, rows)}", f"-DX90_ROWS={rows}", f"-DX90_K={width}", f"-DX90_N={n}"])
@@ -168,7 +199,6 @@ def project(sdk, headers, root, bits, m, k, n, embedding=False):
 """
         adapter = adapter.replace(include, options + include)
     (impl / f"{name}.py").write_text(adapter.replace(include, '    options.append("-I" + PYF_PATH)\n' + include))
-    return op, hiai / "omg", env
 
 
 def align_text(root):

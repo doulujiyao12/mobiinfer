@@ -41,7 +41,10 @@ EOF
     extra+=(-DKIRIN_X90_PROBES "$asm")
 fi
 if [[ -n "${X90_W4A16_PATH:-}" ]]; then
-    test -s "$X90_W4A16_PATH"
+    if [[ "$(head -c 5 "$X90_W4A16_PATH")" != X90A2 ]]; then
+        echo "Regenerate X90_W4A16_PATH with package_x90_w4a16.py (X90A2 required)" >&2
+        exit 1
+    fi
     cat > "$OUT/w4a16.S" <<EOF
 .section .rodata
 .global x90_w4a16_begin, x90_w4a16_length

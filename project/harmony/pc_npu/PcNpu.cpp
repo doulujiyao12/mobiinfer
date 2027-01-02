@@ -325,7 +325,7 @@ struct Session {
 #ifdef __OHOS__
         // This summary has graph IDs, SDK status and counters only. Emit it
         // even when the app's optional stderr capture is off.
-        OH_LOG_Print(LOG_APP, LOG_ERROR, 0x0000, "MobiPcNpu", "x90-resident-v6 %{public}s", message.c_str());
+        OH_LOG_Print(LOG_APP, LOG_ERROR, 0x0000, "MobiPcNpu", "x90-resident-v7 %{public}s", message.c_str());
 #endif
         return false;
     }
@@ -333,7 +333,7 @@ struct Session {
     bool load(const std::string& config, std::string& message) {
         unload();
         const auto now = std::chrono::system_clock::now().time_since_epoch();
-        trace("load runtime=x90-resident-v6 policy=keep_until_unload unix_ms=" +
+        trace("load runtime=x90-resident-v7 policy=keep_until_unload unix_ms=" +
               std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(now).count()));
         auto slash = config.rfind('/');
         if (slash == std::string::npos || config.substr(slash) != "/config.json") {

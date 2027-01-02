@@ -21,30 +21,32 @@ static_assert(X90_M >= 1 && X90_M <= 8, "Invalid verification width");
 // Byte offsets. UB starts with activation scales, sums, FP16 output and FP32 carry.
 // The temporary input is dead before the first UB scratch write.
 constexpr int kCarry = 3072;
-constexpr int kWideInput = 4096;
-constexpr int kResident = X90_M <= 4 ? X90_M : 4;
+constexpr int kWideInput = X90_M > 4 ? 5120 : 4096;
 #if X90_BITS == 8
 constexpr int kScratch = 8192;
 constexpr int kInput = kScratch;
 constexpr int kMetadata = 57344;
 constexpr int kL1Weights = 32768 + X90_M * kGroups * kTile * 4;
 static_assert(kInput + X90_M * X90_K * 3 <= kMetadata, "Input staging overflow");
-#else
-// At one or two rows, stream packed weights straight to UB. At higher reuse
-// prefetch a whole tile through L1 to avoid stopping the FP32 reduction.
-constexpr int kScratch = kWideInput + kResident * X90_K * 4;
-constexpr int kInput = kWideInput + X90_M * X90_K * 4;
-constexpr int kL1Weights = 65536;
-constexpr uint16_t kSpan = kGroups <= 16 || X90_M > 2 ? kGroups : 16;
-constexpr uint16_t kLast = kGroups == kSpan ? kGroups : kGroups - kSpan;
-constexpr int kParts = kGroups == kSpan ? 1 : 2;
-constexpr int kChunk = kSpan * kTile * (kGroup / 2);
-constexpr int kMetaChunk = kSpan * kTile * 2;
-constexpr int kMetadata = kScratch + (X90_M <= 2 ? 2 * kChunk : kWeights);
-static_assert(kInput + X90_M * X90_K * 2 <= 122880, "Input staging overflow");
-#endif
 static_assert(kMetadata + 2 * kParams * sizeof(half) <= 122880, "X90 UB overflow");
 static_assert(kL1Weights + 2 * kWeights <= 1048576, "X90 L1 overflow");
+#else
+// Stream packed codes directly into two UB slots for every row count. On
+// X90 the former 65536-byte L1 transfer gave offset-only logits at M=4.
+// FP32 carry for eight rows ends at 5120. Never overlap it with activations.
+constexpr int kScratch = kWideInput + X90_M * X90_K * 4;
+constexpr int kInput = kScratch; // reused by DMA only after prepare has completed
+constexpr int kMaxSpan = X90_M > 4 ? 8 : 16;
+constexpr uint16_t kSpan = kGroups < kMaxSpan ? kGroups : kMaxSpan;
+constexpr int kParts = (kGroups + kSpan - 1) / kSpan;
+constexpr uint16_t kLast = kGroups - (kParts - 1) * kSpan;
+constexpr int kChunk = kSpan * kTile * (kGroup / 2);
+constexpr int kMetaChunk = kSpan * kTile * 2;
+constexpr int kMetadata = kScratch + 2 * kChunk;
+static_assert(kCarry + X90_M * kTile * sizeof(float) <= kWideInput, "FP32 carry overflow");
+static_assert(kInput + X90_M * X90_K * 2 <= 122880, "Input staging overflow");
+static_assert(kMetadata + 2 * kMetaChunk * sizeof(half) <= 122880, "X90 UB overflow");
+#endif
 
 __aicore__ inline void prepare(__ubuf__ half* x, __ubuf__ uint8_t* q, __ubuf__ float* sx, __ubuf__ float* sum) {
     __VEC_SCOPE__ {
@@ -184,7 +186,7 @@ __aicore__ inline void dotPair(vector_f32 (&dot)[Rows], vector_s4x2 packed, __ub
     }
 }
 
-template <uint16_t Rows, bool First, bool Last>
+template <uint16_t Rows, bool First, bool Last, uint16_t Start = 0>
 __aicore__ inline void reduce(__ubuf__ float* input, __ubuf__ uint8_t* scratch, __ubuf__ half* params,
                              __ubuf__ float* sum, __ubuf__ half* y) {
     __VEC_SCOPE__ {
@@ -197,7 +199,7 @@ __aicore__ inline void reduce(__ubuf__ float* input, __ubuf__ uint8_t* scratch, 
             if constexpr (First) {
                 vdup(result[r], 0.f, m, MODE_ZEROING);
             } else {
-                vld(result[r], (__ubuf__ float*)kCarry + r * kTile, NORM);
+                vld(result[r], (__ubuf__ float*)kCarry + (Start + r) * kTile, NORM);
             }
         }
         constexpr uint16_t groups = Last ? kLast : kSpan;
@@ -245,10 +247,21 @@ __aicore__ inline void reduce(__ubuf__ float* input, __ubuf__ uint8_t* scratch, 
                 vcvt(out, result[r], m, ROUND_R, RS_DISABLE, PART_EVEN);
                 vsts(out, y + r * kTile, 0, PK_B32, m);
             } else {
-                vsts(result[r], (__ubuf__ float*)kCarry + r * kTile, 0, NORM_B32, m);
+                vsts(result[r], (__ubuf__ float*)kCarry + (Start + r) * kTile, 0, NORM_B32, m);
             }
         }
     }
+}
+
+// Four rows fit the vector register budget. Reuse each UB tile for the
+// remaining rows, with disjoint FP32 carry slots across K chunks.
+template <bool First, bool Last>
+__aicore__ inline void reduceTile(__ubuf__ float* input, __ubuf__ uint8_t* scratch, __ubuf__ half* params,
+                                 __ubuf__ float* sum, __ubuf__ half* y) {
+    reduce<(X90_M < 4 ? X90_M : 4), First, Last>(input, scratch, params, sum, y);
+#if X90_M > 4
+    reduce<X90_M - 4, First, Last, 4>(input + 4 * X90_K, scratch, params, sum + 4 * kGroups, y + 4 * kTile);
+#endif
 }
 
 #endif
@@ -273,16 +286,15 @@ __aicore__ inline void projectRows(__gm__ half* output, __gm__ half* input, __gm
     auto params = (__ubuf__ half*)kMetadata;
     copy_gm_to_ubuf(x, input, 0, 1, X90_M * X90_K / 16, 0, 0);
     set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
-#if X90_BITS == 8 || X90_M > 2
+#if X90_BITS == 8
     auto b = (__cbuf__ uint8_t*)kL1Weights;
     copy_gm_to_cbuf_align(b, weights, 0, 1, kWeights, 0, 0, 0, 0);
 #endif
     wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
     prepare(x, q, sx, sum);
-#if X90_BITS == 8 || X90_M > 4
+#if X90_BITS == 8
     set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
     wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
-#if X90_BITS == 8
     auto a = (__cbuf__ uint8_t*)0;
     auto acc = (__cbuf__ int32_t*)32768;
 #if X90_M == 1
@@ -297,13 +309,6 @@ __aicore__ inline void projectRows(__gm__ half* output, __gm__ half* input, __gm
     set_flag(PIPE_MTE3, PIPE_MTE1, EVENT_ID0);
     wait_flag(PIPE_MTE3, PIPE_MTE1, EVENT_ID0);
     load_cbuf_to_ca((__ca__ uint8_t*)0, a, 0, (X90_M == 1 ? 1 : 2) * kGroups, 1, 0, 0, inc);
-#else
-    // Spill only when all widened rows and the packed tile cannot coexist in UB.
-    auto cache = (__cbuf__ float*)0;
-    copy_ubuf_to_cbuf(cache, wide, 0, 1, X90_M * X90_K / 8, 0, 0);
-#endif
-#endif
-#if X90_BITS == 8 || X90_M > 2
     // Fetch the next tile into the other L1 / UB slots while this tile computes.
     copy_gm_to_ubuf(params, metadata, 0, 1, kParams / 16, 0, 0);
     pipe_barrier(PIPE_ALL);
@@ -316,7 +321,6 @@ __aicore__ inline void projectRows(__gm__ half* output, __gm__ half* input, __gm
             copy_gm_to_cbuf_align(b + (1 - slot) * kWeights, weights + (tile + 1) * kWeights,
                                   0, 1, kWeights, 0, 0, 0, 0);
         }
-#if X90_BITS == 8
         cube(b + slot * kWeights, acc);
         for (int r = 0; r < X90_M; ++r) {
             // Gather one token from [group, token, channel] into a reusable UB slice.
@@ -331,23 +335,6 @@ __aicore__ inline void projectRows(__gm__ half* output, __gm__ half* input, __gm
                 wait_flag(PIPE_V, PIPE_MTE1, EVENT_ID0);
             }
         }
-#else
-        copy_cbuf_to_ubuf(scratch, b + slot * kWeights, 0, 1, kWeights / 32, 0, 0);
-#if X90_M > 4
-        copy_cbuf_to_ubuf(wide, cache, 0, 1, 4 * X90_K / 8, 0, 0);
-#endif
-        set_flag(PIPE_MTE1, PIPE_V, EVENT_ID0);
-        wait_flag(PIPE_MTE1, PIPE_V, EVENT_ID0);
-        reduce<kResident, true, true>(wide, scratch, params + slot * kParams, sum, y);
-#if X90_M > 4
-        set_flag(PIPE_V, PIPE_MTE1, EVENT_ID0);
-        wait_flag(PIPE_V, PIPE_MTE1, EVENT_ID0);
-        copy_cbuf_to_ubuf(wide, cache + 4 * X90_K, 0, 1, (X90_M - 4) * X90_K / 8, 0, 0);
-        set_flag(PIPE_MTE1, PIPE_V, EVENT_ID0);
-        wait_flag(PIPE_MTE1, PIPE_V, EVENT_ID0);
-        reduce<X90_M - 4, true, true>(wide, scratch, params + slot * kParams, sum + 4 * kGroups, y + 4 * kTile);
-#endif
-#endif
         set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
         wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
         copy_ubuf_to_gm(output + tile * kTile, y, 0, X90_M, kTile / 16, 0, (X90_N - kTile) / 16);
@@ -377,9 +364,11 @@ __aicore__ inline void projectRows(__gm__ half* output, __gm__ half* input, __gm
         auto activations = wide + part * kSpan * kGroup;
         auto sums = sum + part * kSpan;
         if (part == 0) {
-            reduce<X90_M, true, kParts == 1>(activations, w, p, sums, y);
+            reduceTile<true, kParts == 1>(activations, w, p, sums, y);
+        } else if (part + 1 < kParts) {
+            reduceTile<false, false>(activations, w, p, sums, y);
         } else {
-            reduce<X90_M, false, true>(activations, w, p, sums, y);
+            reduceTile<false, true>(activations, w, p, sums, y);
         }
         if (part == kParts - 1) {
             set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);

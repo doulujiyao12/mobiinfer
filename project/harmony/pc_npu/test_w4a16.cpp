@@ -47,10 +47,22 @@ int main(int argc, char** argv) {
             --r.originalCrc;
             ++r.crc;
             assert(std::strcmp(decode(), "output_mismatch") == 0);
+            --r.crc;
+            auto stale = pack;
+            stale[4] = '1';
+            Record unused{};
+            assert(!find(stale.data(), stale.size(), name, unused));
             std::vector<uint8_t> bad(payload, payload + sizeof(Span) * r.count + r.compressed);
-            std::memset(bad.data(), 0xff, sizeof(Span));
-            assert(std::strcmp(restore(r, bad.data(), original.data(), original.size(), data.data(), data.size()),
-                               "invalid_weight_span") == 0);
+            auto invalid = [&](Span span) {
+                std::memcpy(bad.data(), &span, sizeof(span));
+                const auto* err = restore(r, bad.data(), original.data(), original.size(), data.data(), data.size());
+                assert(err && std::strcmp(err, "invalid_weight_span") == 0);
+            };
+            invalid({r.targetWeights, 0, 1, 0, 0});
+            invalid({0, r.weights, 1, 0, 0});
+            invalid({0, 0, 1, 1, 8});
+            invalid({0, 0, 1, 1, 0});
+            invalid({0, 0, 1, 33, 32});
         }
         ++changed;
     }

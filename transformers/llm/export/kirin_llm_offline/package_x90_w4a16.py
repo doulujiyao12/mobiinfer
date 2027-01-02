@@ -22,39 +22,69 @@ def reorder(raw, groups, stride):
     return data.reshape(-1, groups, 2, 4, 128).transpose(0, 3, 1, 2, 4).tobytes()
 
 
+def gaps(spans, length):
+    end = 0
+    for offset, size in sorted(spans):
+        if offset < end or offset + size > length:
+            raise ValueError("Overlapping or out-of-range tensor")
+        if offset != end:
+            yield end, offset
+        end = offset + size
+    if end != length:
+        yield end, length
+
+
 def record(src, old, new):
     start, size = weight_range(old)
     prefix, length = weight_range(new)
-    if size != length:
-        raise ValueError(f"Weight partition size changed for {src.name}")
     weights = old[start:start + size]
-    target = bytearray(weights)
+    target = new[prefix:prefix + length]
     graph = onnx.load(src / "model.onnx").graph
     tensors = {t.name: t for t in graph.initializer}
     matrices = json.loads((src / "matrices.json").read_text())
     shapes = [((m["n"] + 255) // 256, min(2048, m["k"] - k) // 64)
               for m in matrices for k in range(0, m["k"], 2048)]
     nodes = [n for n in graph.node if n.op_type == "X90W4A8"]
-    spans = set()
+    spans, source_ranges, target_ranges = set(), set(), set()
     for node, (tiles, groups) in zip(nodes, shapes, strict=True):
         for key, stride in zip(node.input[1:], (32, 4), strict=True):
             raw = tensors[key].raw_data
             offset = weights.find(raw)
-            if offset < 0 or len(raw) != tiles * 256 * groups * stride:
+            dest = target.find(reorder(raw, groups, stride))
+            if offset < 0 or dest < 0 or len(raw) != tiles * 256 * groups * stride:
                 raise ValueError(f"Unbound tensor {src.name}/{key}")
-            target[offset:offset + len(raw)] = reorder(raw, groups, stride)
-            spans.add((offset, tiles, groups, stride))
-    if not spans or target != new[prefix:prefix + size]:
-        raise ValueError(f"Reordered weights differ from compiled W4A16 for {src.name}")
-    end = 0
-    for offset, tiles, groups, stride in sorted(spans):
-        if offset < end:
-            raise ValueError(f"Overlapping spans for {src.name}")
-        end = offset + tiles * 256 * groups * stride
-    table = b"".join(struct.pack("<4I", *span) for span in sorted(spans))
-    metadata = zlib.compress(new[:prefix] + new[prefix + size:], 9)
-    header = struct.pack("<8s9I", src.name.encode(), len(old), zlib.crc32(old), start, size,
-                         len(new), zlib.crc32(new), prefix, len(spans), len(metadata))
+            source_ranges.add((offset, len(raw)))
+            target_ranges.add((dest, len(raw)))
+            spans.add((dest, offset, tiles, groups, stride))
+    if not spans:
+        raise ValueError(f"Missing projection weights in {src.name}")
+
+    # Removing the FP16 normalization columns changes the size and order of
+    # constants. Locate unchanged blocks in the original partition. Merge
+    # neighboring copies, leaving only new bytes and graph metadata to deflate.
+    block = 256
+    blocks = {}
+    for lo, hi in gaps(source_ranges, size):
+        for i in range(lo, hi - block + 1, block):
+            blocks[weights[i:i + block]] = i
+    copies = []
+    for lo, hi in gaps(target_ranges, length):
+        for i in range(lo, hi - block + 1, block):
+            data = target[i:i + block]
+            offset = blocks.get(data)
+            if offset is None or not any(data):
+                continue
+            if copies and copies[-1][0] + copies[-1][2] == i and copies[-1][1] + copies[-1][2] == offset:
+                copies[-1][2] += block
+            else:
+                copies.append([i, offset, block, 0, 0])
+    spans.update(map(tuple, copies))
+    target_ranges.update((dest, count) for dest, _, count, _, _ in copies)
+    extra = b"".join(target[lo:hi] for lo, hi in gaps(target_ranges, length))
+    table = b"".join(struct.pack("<5I", *span) for span in sorted(spans))
+    metadata = zlib.compress(new[:prefix] + extra + new[prefix + length:], 9)
+    header = struct.pack("<8s10I", src.name.encode(), len(old), zlib.crc32(old), start, size,
+                         len(new), zlib.crc32(new), prefix, length, len(spans), len(metadata))
     return header + table + metadata
 
 
@@ -77,7 +107,7 @@ def build(export, original, rebuilt, output):
             raise ValueError(f"Changed vision input {asset}")
     if len(records) != len(NAMES):
         raise ValueError("Missing W4A16 projection graphs")
-    output.write_bytes(b"X90A1" + b"".join(records))
+    output.write_bytes(b"X90A2" + b"".join(records))
 
 
 if __name__ == "__main__":

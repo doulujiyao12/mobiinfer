@@ -26,6 +26,7 @@ import qwen35_paged
 sys.path.insert(0, str(Path(__file__).resolve().parent / "x90_ops"))
 from omc import project, run, configure_linker
 from reference import quantize, pack
+from norm import NORMS, compiled_norms, fuse_norms
 from verify import SDK, HEADERS
 
 OPS = Path(__file__).resolve().parent / "x90_ops"
@@ -224,7 +225,13 @@ def compile_graph(root, sdk, headers, *, compact_build=None, io_options=(), bits
     embedding = root.name.startswith("e")
     source = "embedding.cpp" if embedding else "linear.cpp"
     shutil.copyfile(OPS / source, folder / source)
-    _, omg, env = project(sdk, headers, folder, bits, None, None, None, embedding=embedding)
+    norms = ()
+    if bits == 16 and not embedding:
+        ops = {n.op_type for n in onnx.load(root / "model.onnx").graph.node}
+        norms = tuple(name for name in NORMS if name in ops)
+        if norms:
+            shutil.copyfile(OPS / "norm.cpp", folder / "norm.cpp")
+    _, omg, env = project(sdk, headers, folder, bits, None, None, None, embedding=embedding, norms=norms)
     configure_linker(folder, sdk, env, compact=compact_build is not None)
     entry = json.loads((root / "manifest.json").read_text())
     inputs = ";".join(p["name"] + ":" + ",".join(map(str, p["shape"])) for p in entry["inputs"])
@@ -299,6 +306,8 @@ def lower(root, device, bits=8):
         return
     lowerer = Lower(onnx.load(root / "float.onnx"), device, bits)
     matrices = lowerer.convert()
+    if device and bits == 16:
+        fuse_norms(lowerer.model.graph)
     path = root / ("model.onnx" if device else "host.onnx")
     onnx.save(lowerer.model, path)
     audit = json.dumps(matrices, indent=2)
@@ -327,6 +336,16 @@ def audit(root, sdk, device, bits=8):
             raise ValueError(obj)
     expected = "X90W4Embedding" if embedding else f"X90W4A{bits}"
     operators = {n.op_type for n in graph.node if n.op_type.startswith("X90")}
+    if bits == 16 and operators.intersection(NORMS):
+        checked = set()
+        for norm, _, _, obj in compiled_norms(folder):
+            asm = subprocess.check_output([sdk / "tools/bisheng_compiler/bin/llvm-objdump", "-d", obj], text=True)
+            if "VCADD.f32" not in asm or "VSQRT.f32" not in asm or obj.read_bytes() not in data:
+                raise ValueError(f"Invalid normalization binary {obj}")
+            checked.add(norm)
+        if checked != operators.intersection(NORMS):
+            raise ValueError(f"Normalization kernels disagree with graph in {root}")
+        operators -= checked
     if operators != (set() if root.name.startswith("att") else {expected}):
         raise ValueError(f"Unexpected operators in {root}: {operators}")
     weights = {n.input[i] for n in graph.node if n.op_type == expected for i in (1, 2)}

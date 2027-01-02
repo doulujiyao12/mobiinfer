@@ -22,7 +22,7 @@ bool Session::selfTest(const MobiRequestV1& r, std::string& report) {
         return " graph=" + device.diagnostic.substr(0, device.diagnostic.find(' ')) +
                " step=" + PcControls::stage(device.diagnostic);
     };
-    line("runtime=x90-resident-v6 activation=" + std::string(useW4A16 ? "w4a16" : "w4a8") + " decode=" + mode +
+    line("runtime=x90-resident-v7 activation=" + std::string(useW4A16 ? "w4a16" : "w4a8") + " decode=" + mode +
          " prefill_rows=" + std::to_string(prefillTile) + " policy=keep_until_unload");
     const std::vector<int> ids{248045, 846,   198, 144810, 10992, 248046, 198,
                                248045, 74455, 198, 248068, 271,   248069, 271};

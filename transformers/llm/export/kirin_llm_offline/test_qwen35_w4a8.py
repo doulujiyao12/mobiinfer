@@ -9,7 +9,7 @@ from onnx import helper as h, numpy_helper as nh
 
 from qwen35_blocks import phase_mask
 from qwen35_paged import page_sample
-from qwen35_w4a8 import Lower
+from qwen35_w4a8 import Lower, fuse_norms
 from reference import golden, pack, quantize
 from package_qwen35_w4a8 import activation_bits
 from package_x90_w4a16 import reorder
@@ -28,6 +28,47 @@ def project_model(w, m, bias, device, bits=8):
     lower = Lower(model, device, bits)
     assert lower.convert() == [dict(name="head", m=m, k=k, n=n)]
     return model
+
+
+class TestNormalization(unittest.TestCase):
+    @staticmethod
+    def graph(width, unit=False, eps=1.e-6):
+        init = {"shape": np.array([-1, width]), "eps": np.float32(eps), "exp": np.float32(-0.5),
+                "column": np.full((width, 1), 1 if unit else 1. / width, np.float32)}
+        nodes = []
+        x = "input"
+        if width == 1024:
+            nodes.extend([h.make_node("MatMul", [x, "column"], ["mu"]),
+                          h.make_node("Sub", [x, "mu"], ["center"])])
+            x = "center"
+        nodes.extend([h.make_node("Reshape", [x, "shape"], ["rows"]),
+                      h.make_node("Mul", ["rows", "rows"], ["sq"]),
+                      h.make_node("MatMul", ["sq", "column"], ["sum"]),
+                      h.make_node("Add", ["sum", "eps"], ["den"]),
+                      h.make_node("Pow", ["den", "exp"], ["inv"]),
+                      h.make_node("Mul", ["rows", "inv"], ["output"])])
+        return h.make_graph(nodes, "norm", [h.make_tensor_value_info("input", 1, [4, width])],
+                            [h.make_tensor_value_info("output", 1, [4, width])],
+                            [nh.from_array(v, k) for k, v in init.items()])
+
+    def test_row_norms(self):
+        for width, op in [(2048, "X90RmsNorm"), (256, "X90RmsNorm"), (128, "X90UnitNorm"), (1024, "X90LayerNorm")]:
+            with self.subTest(width=width):
+                graph = self.graph(width, op == "X90UnitNorm")
+                self.assertEqual(fuse_norms(graph), 1)
+                self.assertEqual([n.op_type for n in graph.node], ["Reshape", "Cast", op, "Cast"])
+                self.assertEqual(graph.node[0].input[0], "input")
+                self.assertEqual(graph.node[-1].output[0], "output")
+                self.assertEqual([p.name for p in graph.initializer], ["shape"])
+
+    def test_reject_changed_norms(self):
+        graph = self.graph(128)
+        graph.node.extend([h.make_node("Identity", ["sum"], ["used"])])
+        bad_column = self.graph(256)
+        bad_column.initializer[-1].CopyFrom(nh.from_array(np.full((256, 1), 0.5, np.float32), "column"))
+        for bad in [graph, bad_column, self.graph(2048, eps=1.e-5), self.graph(1024, unit=True)]:
+            with self.assertRaises(ValueError):
+                fuse_norms(bad)
 
 
 class TestW4A8(unittest.TestCase):

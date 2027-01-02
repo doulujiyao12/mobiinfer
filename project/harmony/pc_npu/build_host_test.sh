@@ -9,7 +9,10 @@ mkdir -p "$OUT"
 extra=()
 source "$here/prefix.sh"
 if [[ -n "${X90_W4A16_PATH:-}" ]]; then
-    test -s "$X90_W4A16_PATH"
+    if [[ "$(head -c 5 "$X90_W4A16_PATH")" != X90A2 ]]; then
+        echo "Regenerate X90_W4A16_PATH with package_x90_w4a16.py (X90A2 required)" >&2
+        exit 1
+    fi
     extra+=(-DKIRIN_X90_W4A16)
 fi
 "${CXX:-g++}" "${extra[@]}" -std=c++17 -O1 -fno-exceptions -fno-rtti -fPIC -shared -Wl,--no-undefined \

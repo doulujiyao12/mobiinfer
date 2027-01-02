@@ -4,7 +4,7 @@ The PC plugin shares the phone SDK v1 request layout and provides its own entry 
 
 ## Build and stage
 
-From the engine repository root, set `OH` to the OpenHarmony native SDK, `APP` to the app root and `OUT` to a writable staging directory. The device directory must come from the paged X90 export described in `QWEN35_PAGED.md`. The package directory must be new. For v6, prepare `X90_W4A16_PATH`, `X90_PREFIX_PATH` and `X90_CONTROLS` as described below before running build.sh. A build without the upgrade still supports standalone W4A16 models. It runs old W4A8 packages at their original precision.
+From the engine repository root, set `OH` to the OpenHarmony native SDK, `APP` to the app root and `OUT` to a writable staging directory. The device directory must come from the paged X90 export described in `QWEN35_PAGED.md`. The package directory must be new. For v7, prepare `X90_W4A16_PATH`, `X90_PREFIX_PATH` and `X90_CONTROLS` as described below before running build.sh. A build without the upgrade still supports standalone W4A16 models. It runs old W4A8 packages at their original precision.
 
 ```sh
 export OUT="$(mktemp -d)"
@@ -17,7 +17,13 @@ python "$EXPORT/package_pc_npu.py" "$PAGED/device" "$OUT/model" --model "$QWEN35
 
 The staging script verifies graph asset digests and generates the app config and binary tokenizer. The app still downloads the [original W4A8 package](https://www.modelscope.cn/models/fengerhu1/Qwen3.5-2B-X90-W4A8-Paged). Keep that release intact. Standalone W4A16 packages use `kirin_x90_paged_w4a16_v1` and load directly.
 
-## X90 resident v6
+## X90 resident v7
+
+For the original ModelScope W4A8 download, update the plugin and keep the downloaded files. Rebuild the embedded upgrade with `package_x90_w4a16.py`. Its `X90A2` span table accounts for changed constant offsets after device normalization fusion. Both builds reject obsolete `X90A1` blobs. A standalone W4A16 package uses its own kernels, so regenerate that package to get the fix if the log says `weights=direct`.
+
+W4A16 now streams packed weight chunks directly from GM to UB at every row count. The new X90 normalization kernels use FP32 reductions for RMSNorm, unit normalization and centered visual LayerNorm. The host reference, prefix fixture and acceptance thresholds are unchanged. See [X90 device evidence and simulator checks](../../../transformers/llm/export/kirin_llm_offline/x90_ops/ASCENDC_RSI.md).
+
+For the fixed self-test, `qkv_norm_ratio` and `qkv_cos` compare the first checked row in each call with its reference. Both should be near one. `qkv_l2` remains the maximum relative error over all checked rows. Compare `isolated_f_top` with `isolated_h_top` on the same vector. Both should return token 109266. Include `vision` and the warm repeat cases in any follow-up report.
 
 The PC plugin defaults to `block` for the shipped W4A16 path. It uses paged prefill with 16-row projection tiles and one-row greedy decode. Set `pc_decode` to `mtp` in a test configuration to opt into speculative decoding. The PC-only `MOBI_PC_SELF_TEST` request uses both schedules without changing the chat, agent prefix or selected schedule. Keep every loaded graph until unload.
 
