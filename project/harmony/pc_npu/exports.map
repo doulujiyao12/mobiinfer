@@ -1,4 +1,4 @@
 {
-  global: mobi_pc_api_v1;
+  global: mobi_pc_api_v1; mobi_pc_logs_v1;
   local: *;
 };

@@ -11,6 +11,19 @@
 #include <unistd.h>
 #include <vector>
 
+#ifdef KIRIN_X90_COMPACT
+#include "X90Compact.hpp"
+// One d0a record, unchanged weight bytes "ixtur", compressed prefix/suffix "FE".
+extern "C" const uint8_t x90_compact_begin[] = {
+    88, 57, 48, 67, 49, 100, 48, 97, 0, 0, 0, 0, 0, 7, 0, 0, 0, 238, 64, 229, 5, 1, 0, 0, 0, 5,
+    0, 0, 0, 7, 0, 0, 0, 186, 89, 54, 241, 10, 0, 0, 0, 120, 156, 115, 115, 5, 0, 0, 211, 0, 140};
+extern "C" const uint32_t x90_compact_length = sizeof(x90_compact_begin);
+extern "C" int HMS_HiAICompatibility_CheckFromBuffer(const void* data, size_t n) {
+    assert(n == 7 && data);
+    return std::memcmp(data, "fixture", 7) == 0 ? 1 : 0;
+}
+#endif
+
 struct OH_NNCompilation { int slice = -1; bool kv = false; const void* buffer = nullptr; };
 struct OH_NNExecutor { int slice = -1; bool kv = false; };
 struct NN_TensorDesc { bool input; int slice = -1; bool kv = false; size_t index = 0; };
@@ -59,16 +72,18 @@ OH_NNCompilation* OH_NNCompilation_ConstructWithOfflineModelFile(const char* pat
     return result;
 }
 OH_NNCompilation* OH_NNCompilation_ConstructWithOfflineModelBuffer(const void* buffer, size_t n) {
-    assert(n == 7 && !std::memcmp(buffer, "fixture", n));
+    assert(n == 7 && (!std::memcmp(buffer, "fixture", n) || !std::memcmp(buffer, "FixturE", n)));
     auto* result = new OH_NNCompilation;
     result->buffer = buffer;
     return result;
 }
 OH_NN_ReturnCode OH_NNCompilation_SetDevice(OH_NNCompilation*, size_t) { return step("OH_NNCompilation_SetDevice"); }
-OH_NN_ReturnCode HMS_HiAIOptions_SetModelDeviceOrder(OH_NNCompilation*, HiAI_ExecuteDevice*, size_t) {
+OH_NN_ReturnCode HMS_HiAIOptions_SetModelDeviceOrder(OH_NNCompilation*, HiAI_ExecuteDevice* order, size_t count) {
+    assert(count == 1 && order[0] == HIAI_EXECUTE_DEVICE_NPU);
     return step("HMS_HiAIOptions_SetModelDeviceOrder");
 }
-OH_NN_ReturnCode HMS_HiAIOptions_SetFallbackMode(OH_NNCompilation*, HiAI_FallbackMode) {
+OH_NN_ReturnCode HMS_HiAIOptions_SetFallbackMode(OH_NNCompilation*, HiAI_FallbackMode mode) {
+    assert(mode == HIAI_FALLBACK_DISABLED);
     return step("HMS_HiAIOptions_SetFallbackMode");
 }
 OH_NN_ReturnCode HMS_HiAIOptions_SetBandMode(OH_NNCompilation*, HiAI_BandMode) {
@@ -80,7 +95,7 @@ OH_NN_ReturnCode OH_NNCompilation_Build(OH_NNCompilation* compilation) {
     return step("OH_NNCompilation_Build");
 }
 void OH_NNCompilation_Destroy(OH_NNCompilation** p) {
-    if ((*p)->buffer) assert(!std::memcmp((*p)->buffer, "fixture", 7));
+    if ((*p)->buffer) assert(!std::memcmp((*p)->buffer, "fixture", 7) || !std::memcmp((*p)->buffer, "FixturE", 7));
     delete *p;
     *p = nullptr;
     ++compilationsDestroyed;
@@ -90,6 +105,7 @@ OH_NNExecutor* OH_NNExecutor_Construct(OH_NNCompilation* c) {
     // model prevents executor preparation, matching the device failure stage.
     if (step("OH_NNExecutor_Construct") != OH_NN_SUCCESS || liveExecutors >= executorLimit) return nullptr;
     if ((failure == "file_only" || failure == "buffer_memory") && !c->buffer) return nullptr;
+    if (failure == "original" && (!c->buffer || std::memcmp(c->buffer, "FixturE", 7))) return nullptr;
     peakExecutors = std::max(peakExecutors, ++liveExecutors);
     return new OH_NNExecutor{c->slice, c->kv};
 }
@@ -235,6 +251,68 @@ int main(int argc, char** argv) {
     assert(liveExecutors == 58 && executorsDestroyed == destroyed);
     backend->release();
     assert(liveExecutors == 0 && liveTensors == 0 && executorsDestroyed == destroyed + 58);
+#ifdef KIRIN_X90_COMPACT
+    graph.name = "llm_decode_d0a";
+    failure = "original";
+    error.clear();
+    logs.clear();
+    const int attempts = compilationsDestroyed;
+    assert(backend->probe(graph, error) && error.empty());
+    assert(logs.find("level=configure source=buffer options=npu_only") != std::string::npos);
+    assert(logs.find("level=compatibility source=buffer result=1") != std::string::npos);
+    assert(logs.find("level=graph_ready source=compact") != std::string::npos);
+    assert(backend->probe(graph, error) && compilationsDestroyed == attempts + 3);
+    backend->release();
+    assert(backend->probe(graph, error) && compilationsDestroyed == attempts + 4);
+    backend->release();
+    std::ifstream source(path);
+    assert(std::string(std::istreambuf_iterator<char>(source), {}) == "fixture");
+    X90Compact::Record r{};
+    auto payload = X90Compact::find(x90_compact_begin, x90_compact_length, "d0a", r);
+    assert(payload && !X90Compact::find(x90_compact_begin, x90_compact_length - 1, "d0a", r));
+    uint8_t stale[] = "fixturz";
+    assert(!X90Compact::restore(r, payload, stale, 7, error) && error == "source_mismatch");
+    assert(!std::memcmp(stale, "fixturz", 7));
+    uint8_t data[] = "fixture";
+    r.crc++;
+    assert(!X90Compact::restore(r, payload, data, 7, error) && error == "output_mismatch");
+#ifdef KIRIN_X90_PROBES
+    // v4: changing the model header moves the unchanged weight partition.
+    uint8_t moved[] = "xxixtur";
+    std::vector<uint8_t> pack(std::begin(x90_compact_begin), std::end(x90_compact_begin));
+    pack[4] = '2';
+    pack.insert(pack.begin() + 41, {2, 0, 0, 0});
+    uint32_t crc = crc32(0, moved, 7);
+    std::memcpy(pack.data() + 17, &crc, sizeof(crc));
+    payload = X90Compact::find(pack.data(), pack.size(), "llm_decode_d0a", r);
+    assert(payload && r.originalPrefix == 2 && r.prefix == 1);
+    assert(!X90Compact::find(pack.data(), 44, "d0a", r));
+    r.originalPrefix = 3;
+    assert(!X90Compact::restore(r, payload, moved, 7, error) && error == "source_mismatch");
+    r.originalPrefix = 2;
+    assert(X90Compact::restore(r, payload, moved, 7, error));
+    assert(!std::memcmp(moved, "FixturE", 7));
+    Graph diagnostic = graph;
+    diagnostic.name = "check_w4a8";
+    diagnostic.path.clear();
+    diagnostic.probeData = "fixture";
+    diagnostic.probeBytes = 7;
+    failure = "OH_NNExecutor_Construct";
+    error.clear();
+    const int before = compilationsDestroyed;
+    assert(!backend->probe(diagnostic, error));
+    assert(compilationsDestroyed == before + 1 && liveExecutors == 0);
+    assert(error.find("source=probe") != std::string::npos && error.find("compatibility=1") != std::string::npos);
+    failure.clear();
+    error.clear();
+    assert(backend->probe(diagnostic, error) && backend->probe(diagnostic, error));
+    assert(liveExecutors == 1 && compilationsDestroyed == before + 2);
+    backend->releaseGraphs();
+    assert(liveExecutors == 1);
+    backend->release();
+    assert(liveExecutors == 0);
+#endif
+#endif
     unlink(path);
     return 0;
 #endif

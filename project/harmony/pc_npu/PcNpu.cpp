@@ -3,14 +3,18 @@
 #include "X90W4A8.hpp"
 #include "Utf8Stream.hpp"
 #include "PcImage.hpp"
+#include "PcControls.hpp"
 #include "rapidjson/document.h"
 #include "tokenizer/tokenizer.hpp"
 #include <mutex>
 #include <atomic>
+#include <deque>
+#include <set>
 #include <sys/stat.h>
 
 // Keep tokenizer timing private. The phone SDK owns its own logging switch.
 #ifdef __OHOS__
+#include <hilog/log.h>
 extern "C" int MNNInferenceDebugLoggingEnabled(void) {
     return 0;
 }
@@ -54,10 +58,41 @@ int busy() {
     return requests().active != 0 || requests().running;
 }
 
-// The app's SDK already sends stderr to Runtime Logs and HiLog when Debug is on.
-// Keep this bounded to graph transitions and failures. Do not log prompts or output.
+// Failed auto-loads can precede the app's stderr capture. Keep a bounded
+// snapshot per load, including the first target and the latest failure.
+struct Diagnostics {
+    std::mutex mutex;
+    std::deque<std::string> lines;
+
+    void add(const std::string& line) {
+        std::string safe = line.substr(0, 2048);
+        for (const char* key : {"path=", "device_id="}) {
+            size_t pos = 0;
+            while ((pos = safe.find(key, pos)) != std::string::npos) {
+                pos += std::strlen(key);
+                safe.replace(pos, safe.find_first_of(" }\n", pos) - pos, "<hidden>");
+            }
+        }
+        std::lock_guard<std::mutex> guard(mutex);
+        if (line.find("load runtime=") == 0)
+            lines.clear();
+        if (lines.size() == 320)
+            lines.erase(lines.begin() + 40);
+        lines.emplace_back("[PC-NPU] " + safe + "\n");
+    }
+};
+Diagnostics& diagnostics() {
+    static Diagnostics state;
+    return state;
+}
+
 void trace(const std::string& message) {
-    std::fprintf(stderr, "[PC-NPU] %s\n", message.c_str());
+    // The phone SDK's [FULL_NPU] observer has no PC model config or RunSync events.
+    const char* line = message.c_str();
+    if (message.compare(0, 11, "[FULL_NPU] ") == 0)
+        line += 11;
+    diagnostics().add(line);
+    std::fprintf(stderr, "[PC-NPU] %s\n", line);
 }
 
 class Device final : public Backend {
@@ -65,6 +100,7 @@ public:
     std::unique_ptr<Backend> nn;
     uint64_t request = 0;
     std::string diagnostic, rejected;
+    std::set<std::string> pendingFirstRun;
     bool traceLoad = false;
     size_t loads = 0, hits = 0;
     void beginAttempt() {
@@ -77,6 +113,8 @@ public:
         traceLoad = true;
         bool ok = nn->probe(g, error);
         traceLoad = false;
+        if (ok)
+            pendingFirstRun.insert(g.name);
         trace("probe=" + g.name + (ok ? " ok" : " failed " + error));
         return ok;
     }
@@ -92,7 +130,12 @@ public:
             ++loads;
         else
             ++hits;
+        traceLoad = traceLoad || pendingFirstRun.count(g.name);
         bool ok = nn->run(g, inputs, outputs, error);
+        if (ok && traceLoad) {
+            pendingFirstRun.erase(g.name);
+            trace("graph=" + g.name + " level=run_ok");
+        }
         traceLoad = false;
         if (!ok) {
             if (executorConstructionFailed(error))
@@ -156,13 +199,95 @@ struct Session {
         reset();
         tok.reset();
         device.nn.reset();
+        device.pendingFirstRun.clear();
+        device.request = 0;
         prefillTile = X90W4::kTile;
         root.clear();
         Buffer().swap(lastImage);
     }
 
+    void controls(std::string& summary) {
+#ifdef KIRIN_X90_PROBES
+        // These tiny, synthetic graphs run only after the real target widths
+        // have failed. Never execute a probe in a successful inference path.
+        using namespace PcControls;
+        const Control checks[] = {
+            {"w4a8", x90_w4a8_model, x90_w4a8_model_size, x90_w4a8_x, x90_w4a8_y, 256, "projection"},
+            {"w4a16", x90_w4a16_model, x90_w4a16_model_size, x90_w4a16_x, x90_w4a16_y, 256, "projection"},
+            {"mixed", x90_mixed_model, x90_mixed_model_size, x90_mixed_x, x90_mixed_y, 240, "slice"},
+        };
+        for (const auto& control : checks) {
+            if (device.stopped())
+                break;
+            std::string details;
+            auto result = check(device, control, details);
+            summary += " " + std::string(control.name) + "=" + result;
+            trace("control=" + std::string(control.name) + " result=" + result + " " + details);
+        }
+#endif
+        // Single W4A8, small multi-projection, attention and embedding controls.
+        for (const auto* name : {"h0", "mp", "p0b", "att1", "e0"}) {
+            if (device.stopped())
+                break;
+            Graph graph;
+            std::string error;
+            bool parsed = loadGraph(root, name, graph, true);
+            bool ready = parsed && device.probe(graph, error);
+            summary += " " + std::string(name) + "=" + (ready ? "ok" : parsed ? PcControls::stage(error) : "bad_ports");
+        }
+        trace("diagnosis=" + summary);
+    }
+
+    bool prepareTarget(std::string& message) {
+        // Construct the first projection before loading any embeddings. Keep
+        // exactly the scheduler's names so that successful probes are reused.
+        std::string tried, evidence;
+        for (int rows : {X90W4::kTile, 4, 1}) {
+            if (mode == "greedy" && rows != 1)
+                continue;
+            const bool mtp = rows != 1 && (mode == "mtp" || mode == "mtp1");
+            const char* name = rows == X90W4::kTile ? "p0a" : rows == 4 ? "v0a" : "d0a";
+            Graph graph;
+            if (!loadGraph(root, name, graph, true)) {
+                message = std::string("bad ports: ") + name;
+                return false;
+            }
+            if (rows == 1 || (rows == 4 && mtp))
+                graph.name = "llm_decode_" + graph.name;
+            std::string error;
+            if (device.probe(graph, error)) {
+                prefillTile = rows;
+                trace("preflight=ok prefill_rows=" + std::to_string(rows));
+                return true;
+            }
+            if (!executorConstructionFailed(error)) {
+                message = graph.name + " " + error;
+                return false;
+            }
+            if (tried.empty()) {
+                for (const auto* key : {"hiai_version", "compatibility", "resident"}) {
+                    const auto value = PcControls::field(error, key);
+                    if (!value.empty())
+                        evidence += " " + std::string(key) + "=" + value;
+                }
+            }
+            tried += (tried.empty() ? "" : " -> ") + std::string(name);
+        }
+        message = "OH_NNExecutor_Construct failed before embedding on " + tried + evidence;
+        controls(message);
+#ifdef __OHOS__
+        // This summary has graph IDs, SDK status and counters only. Emit it
+        // even when the app's optional stderr capture is off.
+        OH_LOG_Print(LOG_APP, LOG_ERROR, 0x0000, "MobiPcNpu", "x90-resident-v4 %{public}s", message.c_str());
+#endif
+        return false;
+    }
+
     bool load(const std::string& config, std::string& message) {
         unload();
+        const auto now = std::chrono::system_clock::now().time_since_epoch();
+        trace("load runtime=x90-resident-v4 policy=keep_until_unload unix_ms=" +
+              std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(now).count()));
         auto slash = config.rfind('/');
         if (slash == std::string::npos || config.substr(slash) != "/config.json") {
             message = "expected a path to config.json";
@@ -185,20 +310,24 @@ struct Session {
         root = config.substr(0, slash);
         if (!files(root, message))
             return false;
-        // The published config still contains the legacy 2048 MiB file budget.
-        // The PC application loads on demand and keeps all working graphs.
-        trace("load runtime=x90-resident-v2 mode=" + mode + " policy=keep_until_unload");
+#ifdef KIRIN_X90_COMPACT
+        constexpr const char* compact = "enabled";
+#else
+        constexpr const char* compact = "disabled";
+#endif
+        trace("mode=" + mode + " alternate=" + compact);
         device.nn = createNnrtBackend(trace, [this] { return device.traceLoad; });
         if (!device.nn) {
             message = "NNRT unavailable";
             return false;
         }
         BackendOptions options;
+        // Ignore the old 2048 MiB file budget in existing PC downloads.
         options.keepResident = true;
         options.incrementalKv = false;
         device.nn->configure(options);
         Graph probe;
-        if (!loadGraph(root, "e0", probe, true) || !device.probe(probe, message)) {
+        if (!prepareTarget(message) || !loadGraph(root, "e0", probe, true) || !device.probe(probe, message)) {
             unload();
             return false;
         }
@@ -355,16 +484,7 @@ struct Session {
             tried += (tried.empty() ? "" : " -> ") + failed;
             if (tile == 1) {
                 answer = "OH_NNExecutor_Construct failed on " + tried;
-                // Compare small W4A8 and attention graphs without evicting any loaded executors.
-                for (const auto* name : {"p0b", "att1"}) {
-                    if (device.stopped())
-                        return true;
-                    Graph graph;
-                    std::string error;
-                    bool ready = loadGraph(root, name, graph, true) && device.probe(graph, error);
-                    answer += " " + std::string(name) + (ready ? "=ok" : "=failed");
-                }
-                trace(answer);
+                controls(answer);
                 return false;
             }
             tile = tile == X90W4::kTile ? 4 : 1;
@@ -463,4 +583,19 @@ const char* restore(const MobiString* messages, uint32_t count) {
 extern "C" MOBI_API const MobiPcApi* mobi_pc_api_v1() {
     static const MobiPcApi api = {1, reserve, abandon, execute, cancel, busy, reset, unload, restore};
     return &api;
+}
+
+extern "C" MOBI_API void mobi_pc_logs_v1(void* context, MobiWrite write) {
+    auto& state = diagnostics();
+    std::string snapshot;
+    {
+        std::lock_guard<std::mutex> guard(state.mutex);
+        if (!write) {
+            state.lines.clear();
+            return;
+        }
+        for (const auto& line : state.lines)
+            snapshot += line;
+    }
+    write(context, snapshot.data(), snapshot.size());
 }

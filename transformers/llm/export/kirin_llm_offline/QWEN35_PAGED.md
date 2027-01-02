@@ -61,7 +61,7 @@ python "$L/replay_qwen35_x90.py" --model tokenizer --prompt mine.ids --image pho
 
 复制 `mine.ids` 和同名 `.patches` 文件到设备包，进入 device 执行 `sh run.sh mine.ids mtp 48 2048`。若要批量比较，把设备输出复制回开发机，执行 `python "$L/check_qwen35_paged.py" --model tokenizer compare /path/to/outputs`。
 
-以下命令用于原开发机，在完整仓库的 transformers/llm/export/kirin_llm_offline 目录执行。需要 CANN Python 环境、X90 插件、Kit、移动端 DDK 头文件和原始 Qwen3.5-2B 权重。SDK 配置见 x90_ops/verify.py。
+以下命令用于原开发机，在完整仓库的 transformers/llm/export/kirin_llm_offline 目录执行。需要 CANN Python 环境、X90 插件、Kit、移动端 tiling 注册头文件和原始 Qwen3.5-2B 权重。SDK 配置见 x90_ops/verify.py。
 
 ```sh
 export OH=/home/ma-user/workspace/fdh/mobinfer-temp/ohos_sdk_60/native

@@ -4,7 +4,7 @@ The PC plugin shares the phone SDK v1 request layout and provides its own entry 
 
 ## Build and stage
 
-From the engine repository root, set `OH` to the OpenHarmony native SDK, `APP` to the app root and `OUT` to a writable staging directory. The device directory must come from the paged X90 export described in `QWEN35_PAGED.md`. The package directory must be new.
+From the engine repository root, set `OH` to the OpenHarmony native SDK, `APP` to the app root and `OUT` to a writable staging directory. The device directory must come from the paged X90 export described in `QWEN35_PAGED.md`. The package directory must be new. Set `X90_COMPACT_PATH` and `X90_CONTROLS` as described below before building the v4 plugin. Omitting both builds a smaller plugin without alternate graphs or synthetic checks.
 
 ```sh
 export OUT="$(mktemp -d)"
@@ -40,4 +40,30 @@ PC_TEST_REJECT=p0a PC_TEST_REPEAT=1 python "$EXPORT/replay_qwen35_x90.py" \
   --root "$PAGED" --pc-library "$OUT/pc_test.so" --pc-config "$OUT/model/config.json" --limit 13
 ```
 
-Set `PC_TEST_REJECT=p0a,v0a` for single-row prefill without MTP. Rejecting `p0a,v0a,d0a` should fail with the three graph names and the results of two control probes. Real driver diagnostics require the device. In the App, enable Debug before loading, reproduce the failure, then use the copy button below PC-NPU. No prompt or generated text is included in the plugin's diagnostic lines.
+Set `PC_TEST_REJECT=p0a,v0a` for single-row prefill without MTP. Rejecting `p0a,v0a,d0a` should fail with the three graph names and the results of the five control probes. Real driver diagnostics require the device. In the app use the copy button below PC-NPU after loading. The optional `mobi_pc_logs_v1` symbol exposes a bounded in-memory snapshot even after a failed auto-load with Debug off. No prompt or generated text is included in the plugin's diagnostic lines.
+
+## X90 resident v4
+
+The default MTP session constructs `p0a` before loading embeddings. A null executor can trigger an original buffer retry with [HiAI NPU-only settings](https://developer.huawei.com/consumer/en/doc/harmonyos-references/cannkit-hiai-options-8h/) and then an alternate OMC. The [HiAI helper](https://developer.huawei.com/consumer/en/doc/harmonyos-references/cannkit-hiai-helper-8h/) provides the version and optional compatibility evidence. Successful probes remain resident under the scheduler's cache keys. A preflight success proves executor and tensor setup. Look for `level=run_ok` after the first RunSync and output copy, then `done rows=` for the request.
+
+Use the original CANN export workspace for `PAGED`, the matching App model directory for `MODEL`, and the CANN 9.2 installation for `SDK`. Keep the original `build`, `manifest.json` and `model.onnx` for each graph. Use a new `REBUILT` directory. The two build directories must be separate.
+
+```bash
+export EXPORT="$PWD/transformers/llm/export/kirin_llm_offline"
+export REBUILT="$(mktemp -d)"
+export PAGED MODEL SDK
+export X90_COMPACT_PATH="$REBUILT/native.bin"
+export X90_CONTROLS="$REBUILT/controls/device"
+python "$EXPORT/x90_ops/build_controls.py" --sdk "$SDK" --out "$REBUILT/controls" &&
+(
+    cd "$EXPORT" || exit 1
+    python -c 'from package_x90_compact import NAMES; print(*NAMES, sep="\n")' |
+        xargs -P 4 -n 1 python package_x90_compact.py "$PAGED" "$REBUILT" --sdk "$SDK" --native-io --compile
+) &&
+python "$EXPORT/package_x90_compact.py" "$PAGED" "$REBUILT" --sdk "$SDK" --native-io --model "$MODEL" --out "$X90_COMPACT_PATH" &&
+bash project/harmony/pc_npu/build.sh
+```
+
+The v4 alternate uses the precision of the original NPU subgraph ports. It removes redundant outer CastT nodes, including eleven in p0a. Existing tensor copies perform float conversions. Inputs originally consumed as FP32 retain FP32. The packager compares tensor names, shapes, aliases, internal edge precision, weights and executable W4A8 code for every graph. X90C2 adds the original weight offset to X90C1 records so the loader can move the unmodified weights to the new offset inside a private mapping. The CRC checks cover both files. No model download or persistent weight copy is needed. The plugin reuses the first successful alternate for subsequent graphs where available.
+
+After target construction fails at every width, the plugin runs two synthetic single-op graphs and one W4A8 graph with Cast and Slice. The mixed and isolated W4A8 kernels have matching instructions. Each check compares every output row with its own rounded reference at relative L2 tolerance 1e-4. Model controls h0, mp, p0b, att1 and e0 only probe loading. See [the Ascend C experiments](../../../transformers/llm/export/kirin_llm_offline/x90_ops/ASCENDC_RSI.md) for the compiler setup and how to interpret failures. The v4 alternate still requires validation on X90 hardware.

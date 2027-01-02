@@ -6,6 +6,7 @@ import re
 import shutil
 import subprocess
 import sys
+from pathlib import Path
 
 
 def run(command, folder, env, log, timeout=180):
@@ -17,10 +18,9 @@ def run(command, folder, env, log, timeout=180):
 
 
 def isolate(sdk, headers, root):
-    # The Kit installer points ddk/ai_ddk_lib/include at a directory missing in 7.0.1.1.
-    # Use the matching mobile host ABI. The device compiler and simulator stay on 9.2.0.
-    if not (headers / "register/op_def_registry.h").is_file():
-        raise FileNotFoundError(headers / "register/op_def_registry.h")
+    # Keep all host, parser and device search paths inside the selected SDK.
+    if not (sdk / "include/register/op_def_registry.h").is_file():
+        raise FileNotFoundError(sdk / "include/register/op_def_registry.h")
     tools = sdk / "omg/tools"
     ddk = root / "ddk"
     platform = ddk / "tools/platform/kirinx90"
@@ -29,7 +29,7 @@ def isolate(sdk, headers, root):
     for name in ("config", "lib64", "ops"):
         shutil.copytree(tools / "platform/kirinx90" / name, platform / name, symlinks=True)
     shutil.copytree(tools / "tools_omg/master", hiai, symlinks=True)
-    for name, target in (("ddk/ai_ddk_lib/include", headers), ("ddk/ccec_compiler", sdk / "tools/bisheng_compiler"),
+    for name, target in (("ddk/ai_ddk_lib/include", sdk / "include"), ("ddk/ccec_compiler", sdk / "tools/bisheng_compiler"),
                          ("ddk/tikcpp", sdk / "tools/tikcpp"), ("tools/tools_ascendc", tools / "tools_ascendc")):
         link = ddk / name
         link.parent.mkdir(exist_ok=True, parents=True)
@@ -43,6 +43,31 @@ def isolate(sdk, headers, root):
                PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION="python",
                PATH=f"{ddk}/ddk/ccec_compiler/bin:{package}:{os.environ['PATH']}")
     return platform, hiai, package, env
+
+
+def mobile_host(sdk, headers, host, plugin, platform, hiai, package, root, build):
+    # The mobile opbuild and OMG share libai_register's tiling registry.
+    # CANN 9.2's inline StructSizeInfoBase uses a different map/key type.
+    # Preinclude only the mobile registry header. Never add the old include
+    # directory, its shared libraries or its compiler to the search paths.
+    mobile = sdk / "omg/ddk/ai_ddk_lib/include/register/tilingdata_base.h"
+    if not mobile.is_file():
+        mobile = Path(headers) / "register/tilingdata_base.h"
+    if not mobile.is_file() or mobile.samefile(sdk / "include/register/tilingdata_base.h"):
+        raise ValueError("Mobile tiling registry required for Kit 7.0.1.1. Supply --headers with the mobile include root")
+    inc = sdk / "include"
+    dirs = ("", "experiment", "experiment/platform", "experiment/metadef", "experiment/runtime",
+            "ascendc", "ascendc/highlevel_api", "ascendc/highlevel_api/tiling")
+    library = platform / "lib64/libcustom_op.so"
+    with (root / "project.log").open("a") as log:
+        print(f"cann={sdk} host={inc} mobile_tiling={mobile.resolve()} opbuild={package / 'opbuild'}", file=log)
+    build("g++", "-std=c++17", "-O2", "-shared", "-fPIC", "-include", mobile, host, plugin,
+          *(f"-I{inc / sub}" for sub in dirs),
+          "-L", hiai / "lib64", "-lai_register", "-lgraph_host", "-ltiling_api", "-lplatform", "-o", library)
+    auto = root / "autogen"
+    auto.mkdir()
+    build(package / "opbuild", library, auto)
+    return auto
 
 
 def descriptor(name, dtype):
@@ -104,12 +129,7 @@ def project(sdk, headers, root, bits, m, k, n, embedding=False):
     *y_shape = *x1_shape;
     y_shape->SetDim(1, bytes / width * 2);"""
     host.write_text(text.replace(original, guard))
-    library = platform / "lib64/libcustom_op.so"
-    build("g++", "-std=c++11", "-O2", "-shared", "-fPIC", host, plugin, "-I", headers, "-I", headers / "secure",
-          "-L", hiai / "lib64", "-lai_register", "-lgraph_host", "-ltiling_api", "-lplatform", "-o", library)
-    auto = root / "autogen"
-    auto.mkdir()
-    build(package / "opbuild", library, auto)
+    auto = mobile_host(sdk, headers, host, plugin, platform, hiai, package, root, build)
     ini = auto / "aic-kirinx90-ops-info.ini"
     config = platform / "config"
     util = src / "cmake/util"
@@ -159,7 +179,7 @@ def align_text(root):
     return script
 
 
-def configure_linker(root, sdk, env):
+def configure_linker(root, sdk, env, compact=False):
     # Kit 7.0.1.1 resolves ld.lld via PATH. Limit the linker script to
     # the final device link of this isolated project. Leave -r links alone.
     linker = root / "linker"
@@ -169,13 +189,17 @@ def configure_linker(root, sdk, env):
 set -eu
 case " $* " in
     *" -r "*) ;;
-    *" -m aicorelinux "*) set -- "$@" -T "$X90_SCRIPT" ;;
+    *" -m aicorelinux "*)
+        if [ "$X90_COMPACT_ELF" = 1 ]; then
+            set -- "$@" -x -S -z max-page-size=16
+        fi
+        set -- "$@" -T "$X90_SCRIPT" ;;
 esac
 exec "$X90_LD" "$@"
 """)
     wrapper.chmod(0o700)
     env.update(PATH=f"{linker}:{env['PATH']}", X90_LD=str(sdk / "tools/bisheng_compiler/bin/ld.lld"),
-               X90_SCRIPT=str(align_text(root)))
+               X90_SCRIPT=str(align_text(root)), X90_COMPACT_ELF="1" if compact else "0")
 
 
 def compile_model(sdk, headers, root, bits, m, k, n, packed, params, pad_text=False):

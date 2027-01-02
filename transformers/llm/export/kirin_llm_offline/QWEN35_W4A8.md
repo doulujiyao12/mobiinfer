@@ -88,7 +88,7 @@ sh run.sh question.ids mtp1 48 2048
 
 ## 在开发机复现
 
-代码在 `transformers/llm/export/kirin_llm_offline`。测试环境使用 Python 3.10、PyTorch 2.6、Transformers 5.16.1、ONNX 1.22、onnxsim 0.7.3、ONNX Runtime 1.23.2、NumPy 2.2.6。完整构建需要原始 checkpoint、CANN 9.2.0、Kit 7.0.1.1、kirinx90 插件和 OpenHarmony native SDK。Kit 缺少的移动端算子注册头文件沿用本地 6.1.1 DDK。每个算子工程使用独立目录。默认路径见 `x90_ops/verify.py`，可通过 `SDK` 和单图导出的 `--headers` 覆盖。先激活有这些依赖的 Python 环境。
+代码在 `transformers/llm/export/kirin_llm_offline`。测试环境使用 Python 3.10、PyTorch 2.6、Transformers 5.16.1、ONNX 1.22、onnxsim 0.7.3、ONNX Runtime 1.23.2、NumPy 2.2.6。完整构建需要原始 checkpoint、CANN 9.2.0、Kit 7.0.1.1、kirinx90 插件和 OpenHarmony native SDK。移动端 Host 注册仅沿用本地 6.1.1.0 DDK 的 `register/tilingdata_base.h`，详见[兼容实验](x90_ops/ASCENDC_RSI.md)。每个算子工程使用独立目录。默认路径见 `x90_ops/verify.py`，可通过 `SDK` 和单图导出的 `--headers` 覆盖。先激活有这些依赖的 Python 环境。
 
 ```sh
 export OH=/home/ma-user/workspace/fdh/mobinfer-temp/ohos_sdk_60/native

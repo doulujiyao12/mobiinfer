@@ -14,6 +14,7 @@ def _model_schema():
         ("Tensor", ((1, "name", field.TYPE_STRING, False), (2, "dtype", field.TYPE_INT32, False),
                     (3, "shape", "Shape", False))),
         ("Op", ((1, "name", field.TYPE_STRING, False), (2, "type", field.TYPE_STRING, False),
+                (5, "input", field.TYPE_STRING, True),
                 (23, "input_name", field.TYPE_STRING, True), (24, "src_name", field.TYPE_STRING, True),
                 (33, "input_desc", "Tensor", True), (34, "output_desc", "Tensor", True))),
         ("Graph", ((4, "input", field.TYPE_STRING, True), (5, "output", field.TYPE_STRING, True),

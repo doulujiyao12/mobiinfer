@@ -31,7 +31,7 @@ def validate_ports(path, entry):
             if (
                 item["name"] != name
                 or item["shape"] != list(desc.shape.dim)
-                or desc.dtype != {"float32": 1, "int32": 7}[item["dtype"]]
+                or desc.dtype != {"float32": 1, "float16": 2, "int32": 7}[item["dtype"]]
             ):
                 raise ValueError(f"{path}: port mismatch {item} vs {name}, {desc}")
     return dict(zip((p[0] for p in outputs), net.src_name))

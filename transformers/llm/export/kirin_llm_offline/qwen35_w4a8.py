@@ -212,14 +212,14 @@ def embedding_graph(root, name):
     ref_run(root, {"token": sample[0].numpy()}, outs)
 
 
-def compile_graph(root, sdk, headers):
-    folder = root / "build"
-    folder.mkdir()
+def compile_graph(root, sdk, headers, *, compact_build=None, io_options=()):
+    folder = compact_build if compact_build is not None else root / "build"
+    folder.mkdir(parents=True)
     embedding = root.name.startswith("e")
     source = "embedding.cpp" if embedding else "linear.cpp"
     shutil.copyfile(OPS / source, folder / source)
     _, omg, env = project(sdk, headers, folder, 8, None, None, None, embedding=embedding)
-    configure_linker(folder, sdk, env)
+    configure_linker(folder, sdk, env, compact=compact_build is not None)
     entry = json.loads((root / "manifest.json").read_text())
     inputs = ";".join(p["name"] + ":" + ",".join(map(str, p["shape"])) for p in entry["inputs"])
     log = folder / "omg.log"
@@ -230,6 +230,7 @@ def compile_graph(root, sdk, headers):
             "--framework=5",
             f"--output={folder}/model",
             f"--input_shape={inputs}",
+            *io_options,
             "--target=omc",
             "--platform=kirinx90",
             "--weight_data_type=FP16",

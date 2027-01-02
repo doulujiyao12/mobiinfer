@@ -26,6 +26,12 @@
 #include <set>
 #include <sys/mman.h>
 #include <unistd.h>
+#include "X90HiAi.hpp"
+#ifdef KIRIN_X90_COMPACT
+#include "X90Compact.hpp"
+extern "C" const uint8_t x90_compact_begin[];
+extern "C" const uint32_t x90_compact_length;
+#endif
 #endif
 
 namespace KirinFullNpu {
@@ -70,13 +76,13 @@ struct OfflineBuffer {
     void* data = MAP_FAILED;
     size_t size = 0;
 
-    bool map(const std::string& path, size_t length) {
+    bool map(const std::string& path, size_t length, bool copyOnWrite = false) {
         int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
         if (fd < 0) return false;
         struct stat info {};
         if (fstat(fd, &info) == 0 && S_ISREG(info.st_mode) && size_t(info.st_size) == length) {
             size = length;
-            data = mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0);
+            data = mmap(nullptr, size, copyOnWrite ? PROT_READ | PROT_WRITE : PROT_READ, MAP_PRIVATE, fd, 0);
         }
         close(fd);
         return data != MAP_FAILED;
@@ -125,6 +131,9 @@ public:
     }
     void configure(const BackendOptions& value) override {
         resident.clear(); kvBuffers.clear(); kvBytes = 0; options = value; configured = true;
+#ifdef KIRIN_X90_COMPACT
+        preferCompact = false;
+#endif
         restorePolicy();
         if (options.keepResident) {
             if (diagnosticsEnabled()) log("[FULL_NPU] level=cache_config policy=keep_until_unload");
@@ -360,6 +369,29 @@ private:
 
 #ifdef KIRIN_NNRT_ONLY
     std::set<std::string> preferBuffer;
+    X90HiAi pcApi;
+    std::string apiStatus;
+#ifdef KIRIN_X90_COMPACT
+    bool preferCompact = false;
+    DeviceGraph* loadCompact(const Graph& g, std::string& error, bool cacheKv) {
+        X90Compact::Record r{};
+        auto* payload = X90Compact::find(x90_compact_begin, x90_compact_length, g.name, r);
+        if (!payload) return nullptr;
+        OfflineBuffer view;
+        std::string reason;
+        if (!view.map(g.path, r.originalSize, true) ||
+            !X90Compact::restore(r, payload, static_cast<uint8_t*>(view.data), view.size, reason)) {
+            if (diagnosticsEnabled()) log("[FULL_NPU] graph=" + g.name + " level=compact_skipped reason=" +
+                                          (reason.empty() ? "map_or_size" : reason));
+            return nullptr;
+        }
+        const bool nativeIo = X90Compact::nativeIo(x90_compact_begin, x90_compact_length);
+        if (diagnosticsEnabled())
+            log("[FULL_NPU] graph=" + g.name + " level=verified_omc original_crc=ok output_crc=ok variant=" +
+                (nativeIo ? "native_io" : "compact"));
+        return loadOnce(g, error, cacheKv, true, view.data, r.size, nativeIo ? "native_io" : "compact");
+    }
+#endif
 #endif
     DeviceGraph* load(const Graph& g, std::string& error, bool cacheKv = false) {
         auto previous = resident.find(g.name);
@@ -368,14 +400,56 @@ private:
             return previous->second.get();
         }
 #ifdef KIRIN_NNRT_ONLY
+        if (!pcApi.initialized) {
+            apiStatus = pcApi.resolve(hiaiLibrary);
+            if (diagnosticsEnabled()) log("[FULL_NPU] " + apiStatus);
+        }
+#ifdef KIRIN_X90_PROBES
+        if (g.probeData || g.probeBytes) {
+            if (!g.probeData || !g.probeBytes || !g.weightDir.empty() || !g.path.empty() || !options.keepResident) {
+                error = "step=validate_probe invalid embedded graph";
+                return nullptr;
+            }
+            return loadOnce(g, error, cacheKv, true, g.probeData, g.probeBytes, "probe");
+        }
+#endif
+#ifdef KIRIN_X90_COMPACT
+        // Once proven usable, avoid two rejected builds on each subsequent
+        // projection. Missing records and different model versions use NNRT.
+        const bool compactFirst = options.keepResident && preferCompact && g.weightDir.empty();
+        if (compactFirst) {
+            error.clear();
+            auto* alternate = loadCompact(g, error, cacheKv);
+            if (alternate || (!error.empty() && !executorConstructionFailed(error))) return alternate;
+            error.clear();
+        }
+#endif
         const bool buffer = g.weightDir.empty() && preferBuffer.count(g.path) != 0;
         auto* result = loadOnce(g, error, cacheKv, buffer);
         if (result || !g.weightDir.empty() || !executorConstructionFailed(error)) return result;
         // In PC mode an alternative load must leave every working executor intact.
-        // Change just the model transport, once, without changing the graph.
+        // The original buffer route also requests NPU-only options if available.
         const std::string firstError = error;
         error.clear();
         result = loadOnce(g, error, cacheKv, !buffer);
+#ifdef KIRIN_X90_COMPACT
+        if (!result && options.keepResident && !compactFirst && executorConstructionFailed(error)) {
+            std::string compactError;
+            result = loadCompact(g, compactError, cacheKv);
+            if (result) {
+                preferCompact = true;
+                error.clear();
+                return result;
+            }
+            if (!compactError.empty()) {
+                if (!executorConstructionFailed(compactError)) {
+                    error = compactError;
+                    return nullptr;
+                }
+                error += " compact={" + compactError + "}";
+            }
+        }
+#endif
         if (!result) {
             // Do not turn an explicit memory error from the second attempt into
             // a request to try another graph family.
@@ -393,18 +467,19 @@ private:
 #endif
     }
 
-    DeviceGraph* loadOnce(const Graph& g, std::string& error, bool cacheKv, bool buffer) {
+    DeviceGraph* loadOnce(const Graph& g, std::string& error, bool cacheKv, bool buffer,
+                          const void* embedded = nullptr, size_t embeddedBytes = 0, const char* variant = nullptr) {
         const bool verbose = diagnosticsEnabled();
         auto trace = [&](const std::string& text) { if (diagnosticsEnabled()) log("[FULL_NPU] graph=" + g.name + " " + text); };
         const auto begin = verbose ? Clock::now() : Clock::time_point{};
         struct stat fileInfo {};
-        if (stat(g.path.c_str(), &fileInfo) != 0 || !S_ISREG(fileInfo.st_mode) || fileInfo.st_size <= 0) {
+        if (!embedded && (stat(g.path.c_str(), &fileInfo) != 0 || !S_ISREG(fileInfo.st_mode) || fileInfo.st_size <= 0)) {
             error = "Offline graph file missing or empty: " + g.path;
             if (verbose) trace("level=error " + error);
             return nullptr;
         }
         InitWeights initWeights = nullptr;
-        size_t modelBytes = size_t(fileInfo.st_size), weightBytes = 0;
+        size_t modelBytes = embedded ? embeddedBytes : size_t(fileInfo.st_size), weightBytes = 0;
         std::string weightEvidence;
         if (!g.weightDir.empty()) {
             if (g.weightFiles.empty()) { error = "External weight file list is empty"; return nullptr; }
@@ -466,14 +541,16 @@ private:
         if (!selected) { error = "HIAI_F NPU device not found"; return nullptr; }
         OH_NNCompilation* compilation = nullptr;
 #ifdef KIRIN_NNRT_ONLY
-        const std::string source = buffer ? "buffer" : "file";
+        const std::string source = variant ? variant : buffer ? "buffer" : "file";
         if (verbose) {
             trace("level=prepare source=" + source + " device=HIAI_F device_id=" + std::to_string(deviceId) +
                   " bytes=" + std::to_string(modelBytes) + " resident=" + std::to_string(residentBeforeLoad) +
                   " resident_file_bytes=" + std::to_string(residentBytes()));
         }
         OfflineBuffer mapping;
-        if (buffer) {
+        if (embedded) {
+            compilation = OH_NNCompilation_ConstructWithOfflineModelBuffer(embedded, embeddedBytes);
+        } else if (buffer) {
             if (!mapping.map(g.path, modelBytes)) {
                 error = "cannot map offline model: " + g.name;
                 traceLoadFailure();
@@ -485,12 +562,23 @@ private:
         {
             compilation = OH_NNCompilation_ConstructWithOfflineModelFile(g.path.c_str());
         }
-        if (!compilation) { error = "Cannot construct offline model: " + g.name; return nullptr; }
+        if (!compilation) {
+            error = "step=OH_NNCompilation_ConstructWithOfflineModel" + std::string(buffer ? "Buffer" : "File") +
+                    " result=nullptr graph=" + g.name;
+            traceLoadFailure();
+            return nullptr;
+        }
         const char* step = "OH_NNCompilation_SetDevice";
         auto ret = OH_NNCompilation_SetDevice(compilation, deviceId);
         double buildMs = 0, weightMs = 0;
         auto bandRet = OH_NN_SUCCESS;
-#ifndef KIRIN_NNRT_ONLY
+#ifdef KIRIN_NNRT_ONLY
+        std::string configuration = "options=nnrt";
+        if (ret == OH_NN_SUCCESS && buffer) {
+            configuration = pcApi.configure(compilation);
+            if (verbose) trace("level=configure source=" + source + " " + configuration);
+        }
+#else
         HiAI_ExecuteDevice order[] = {HiAI_ExecuteDevice::HIAI_EXECUTE_DEVICE_NPU};
         if (ret == OH_NN_SUCCESS) {
             step = "HMS_HiAIOptions_SetModelDeviceOrder";
@@ -514,6 +602,9 @@ private:
         }
         if (ret != OH_NN_SUCCESS) {
             error = "step=" + std::string(step) + " ret=" + returnCode(ret) + " path=" + g.path;
+#ifdef KIRIN_NNRT_ONLY
+            error += " source=" + source + " " + configuration;
+#endif
             OH_NNCompilation_Destroy(&compilation);
             if (std::string(step) == "OH_NNCompilation_Build" &&
                 (ret == OH_NN_FAILED || ret == OH_NN_MEMORY_ERROR) && backoff(g, error)) {
@@ -531,7 +622,13 @@ private:
         if (!device->executor) {
             error = "step=OH_NNExecutor_Construct result=nullptr path=" + g.path;
 #ifdef KIRIN_NNRT_ONLY
+            if (buffer && pcApi.check) {
+                const auto verdict = pcApi.check(embedded ? embedded : mapping.data, modelBytes);
+                error += " compatibility=" + std::to_string(verdict);
+                if (verbose) trace("level=compatibility source=" + source + " result=" + std::to_string(verdict));
+            } else if (buffer) error += " compatibility=unavailable";
             error += " source=" + source + " build=ok resident=" + std::to_string(residentBeforeLoad);
+            error += " " + configuration + " " + apiStatus;
             if (verbose) trace("level=construct_failed source=" + source + " build=ok build_ms=" +
                                std::to_string(buildMs) + " executor_construct_ms=" + std::to_string(executorMs) +
                                " resident=" + std::to_string(residentBeforeLoad) + resourceSnapshot());
@@ -654,7 +751,7 @@ private:
             trace(ready + " load_ms=" + std::to_string(elapsedMs(begin)) +
                   " build_ms=" + std::to_string(buildMs) + " executor_construct_ms=" + std::to_string(executorMs) +
                   " init_weights_ms=" + std::to_string(weightMs) + " prepare_tensors_ms=" + std::to_string(elapsedMs(tensorsBegin)) +
-                  " file_bytes=" + std::to_string(fileInfo.st_size) + " external_weight_bytes=" + std::to_string(weightBytes) +
+                  " file_bytes=" + std::to_string(modelBytes - weightBytes) + " external_weight_bytes=" + std::to_string(weightBytes) +
                   " resident_models=" + std::to_string(residentBeforeLoad) +
                   (options.keepResident ? " policy=keep_until_unload" : " effective_max_graphs=" + std::to_string(effectiveGraphs)) +
                   " incremental_input_bytes=" + std::to_string(incrementalKvBytes) + " persistent_pool_bytes=" + std::to_string(kvBytes) +

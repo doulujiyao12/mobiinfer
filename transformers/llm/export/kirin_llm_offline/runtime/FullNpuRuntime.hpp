@@ -64,6 +64,11 @@ struct Graph {
     // Optional physical Gather models partitioned along the hidden dimension.
     // Their outputs concatenate to this graph's original logical interface.
     std::vector<EmbeddingSlice> embeddingSlices;
+#ifdef KIRIN_X90_PROBES
+    // Read-only synthetic OMC linked into the PC plugin. Lifetime is the DSO's.
+    const void* probeData = nullptr;
+    size_t probeBytes = 0;
+#endif
 };
 
 using Log = std::function<void(const std::string&)>;

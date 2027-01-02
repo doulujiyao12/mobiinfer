@@ -1,0 +1,42 @@
+# Kirin Ascend C 算子迭代记录
+
+## 先确认硬件、工具和验证范围
+
+- 从华为[AscendC 算子开发](https://developer.huawei.com/consumer/cn/doc/doccenter-capabilities/cannkit-ascendc-operator-development)进入[开发环境](https://developer.huawei.com/consumer/cn/doc/doccenter-capabilities/cannkit-environment-preparation)和[算子工程](https://developer.huawei.com/consumer/cn/doc/doccenter-capabilities/cannkit-operator-development)。记录基础包、扩展包、目标插件、编译器路径与版本。把设备系统版本、SDK API、HiAI 版本、编译日志和输入形状放在同一份实验记录里。
+- [迁移概述](https://developer.huawei.com/consumer/cn/doc/doccenter-capabilities/cannkit-migration-guidance-overview)给出 X90 为 `__NPU_ARCH__ == 3003`，9030 为 `3113`。二者都是单核耦合架构，不能照搬分离架构的 AIC/AIV 分工、核间同步或 GM 原子更新。优先从平台读取资源上限，校验 UB、L1 和每块数据的占用范围。
+- [矩阵计算](https://developer.huawei.com/consumer/cn/doc/doccenter-capabilities/cannkit-basic-matrix-computation)指出 X90 的 Mmad 左矩阵用 ZZ，9030 用 ZN。移植前单独验证 LoadData、L0A 分形、符号扩展和分组位置。两者都不支持 MmadWithSparse。9050 需要独立确认，不能沿用这张映射表推导。
+- 按[编译迁移](https://developer.huawei.com/consumer/cn/doc/doccenter-capabilities/cannkit-operator-compilation-migration-guide)对齐 `AddConfig("kirinx90")`、标准工程的 `ASCEND_COMPUTE_UNIT` 和目标平台。X90、9030 当前不支持异构编译。用[ONNX 适配](https://developer.huawei.com/consumer/cn/doc/doccenter-capabilities/cannkit-onnx-framework)核对算子注册名与属性映射，常量权重类型要在导出前对齐。查看最终 OMC 的端口和实际插入的 CastT。
+- [调测工具](https://developer.huawei.com/consumer/cn/doc/doccenter-capabilities/cannkit-commissioning-tools)针对静态 shape。按单 token、投机验证、多行预填充分开采样，保留每行误差、指令、仿真周期与真机耗时。仿真通过后继续检查设备构图、创建执行器、运行和结果。
+
+## 本地工具链实验
+
+测试环境为 CANN 9.2.0、CANN Kit tools 7.0.1.1 和 kirinx90 插件。实际检查顺序如下。
+
+1. 对内置 ReLU 使用 `atc --framework=5 --target=omc --soc_version=KirinX90` 成功生成 OMC。基础包 `op_build` 能用 X90 配置生成 AddCustom 的描述文件。本地尝试用标准自定义 OPP 和 ATC 入图时，未注册路径报 E13010，加载原型、解析器与 tiling 后在分图阶段报 E19999，缺少 `main_graph.air`。ReLU 分图日志也出现过 E19999，但有中间文件并完成后续编译。因此要同时检查进程退出码、分图产物、最终 OMC 和分区记录。
+2. 本机扩展包的 `omg/ddk/ai_ddk_lib/include` 指向缺失目录。把基础包全部 Host 头文件直接交给移动端 `opbuild` 时，能写出 ini，进程最终却报 `free(): invalid pointer`。隐藏符号时 OMG 在预构建阶段报 `map::at`。去掉 tiling 数据注册后则明确提示 `no tiling data registered`。基础包与移动头文件的 tiling 注册表使用不同键类型和单例实现。这些是主机侧实验，无法单独解释设备报错。
+3. [omc.py](omc.py) 在独立目录构建。Host、ONNX 解析器、编译器、链接器和工具库均选当前 CANN 套件。仅为移动端 Host 注册预包含 `register/tilingdata_base.h`，本机从 DDK 6.1.1.0 取该文件。每个 `project.log` 记录实际来源。旧包库不会打入 App。后续若新版补齐移动端头文件，先用同一组算子重复验证，再移除兼容路径。
+4. 用官方[AddCustom 示例](https://gitcode.com/HarmonyOS_Samples/cannkit_samplecode_add_custom_cpp/tree/master/FrameworkLaunch/AddCustom)的 Host 与 Kernel，将平台改为 kirinx90，配合移动端 msopgen 自动映射、opbuild 和 OMG。输入为两个 [8,2048] FP32 张量，bias 为 1。生成 12556 字节的单 NPU 分区 OMC。W4A8、W4A16、W4 embedding e0 和混合图也均编译成功。保留了 OMG 作为 App 产物生成路径。
+
+## 可重复的小图对照
+
+在本目录用已配置的 CANN Python 环境执行，输出需指向新目录。
+
+```sh
+python -m unittest test_reference
+python build_controls.py --sdk "$SDK" --out "$WORK/controls"
+export X90_CONTROLS="$WORK/controls/device"
+```
+
+固定合成输入 M=3、K=N=256，包含全零组、正负边界和全部 16 种权重编码。单算子的 CAModel 输出对照各自的独立 FP64 参考舍入至 FP16，W4A8 和 W4A16 均为 768/768 一致。混合图用同一份 W4A8 指令和权重，额外包含边界转换及 Slice，保留前 240 列。生成器检查其内核指令、单 NPU 分区和端口。混合图的完整执行及精度要在设备上验证。
+
+| 失败后的对照结果 | 下一步 |
+|---|---|
+| `w4a8=construct_null`，`w4a16=run_ok` | 核对 W4A8 特有的数据布局和内核装载记录。两种实现的差异包含多项变量，不能直接锁定某条 MMAD 指令 |
+| `w4a8=run_ok`，`mixed=construct_null` | 分别去掉 Cast 和 Slice，检查混合图任务与类型转换 |
+| 两张 W4A8 小图都能运行 | 优先缩小到实际 K、N、分组数和多投影组合，比较 h0、mp、p0b |
+| `construct_null` 与 `att1=ok`、`e0=ok` 同时出现 | 记录版本、兼容性返回码、驻留量和同一时段系统 HiLog，避免单凭 nullptr 推断内存或指令问题 |
+| `run_failed`、`mismatch`、`nonfinite` | 已进入执行或数值验证阶段，保留 RunSync 返回码和最大逐行相对 L2 |
+
+## PC 备选图
+
+[构建与复测](../../../../../project/harmony/pc_npu/README.md)使用原始 48 张投影图的转换边界指定 OMG 的输入输出精度。只移动已有的 FP32/FP16 转换，保留原生 FP32 端口。按名称解析 GraphOp 的输入输出，防止同尺寸 K/V、正余弦错位。核对权重分区、所有 W4A8 内核的可执行指令、输出别名以及完整重建字节。本次共移除 307 个外层 CastT。抽取 d0a、v0a、p0a 各一组 K=N=2048 投影，用真实样本做 CAModel 校验，舍入参考的相对 L2 分别为 0、7.79e-8、7.79e-8。这些结果覆盖抽样内核，完整 OMC 的装载及执行仍待真机验证。
