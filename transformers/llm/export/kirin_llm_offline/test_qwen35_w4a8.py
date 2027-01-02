@@ -10,10 +10,12 @@ from onnx import helper as h, numpy_helper as nh
 from qwen35_blocks import phase_mask
 from qwen35_paged import page_sample
 from qwen35_w4a8 import Lower
-from reference import golden, quantize
+from reference import golden, pack, quantize
+from package_qwen35_w4a8 import activation_bits
+from package_x90_w4a16 import reorder
 
 
-def project_model(w, m, bias, device):
+def project_model(w, m, bias, device, bits=8):
     n, k = w.shape
     graph = h.make_graph(
         [h.make_node("Gemm", ["x", "weights", "bias"], ["y"], transB=1, name="head")],
@@ -23,12 +25,44 @@ def project_model(w, m, bias, device):
         [nh.from_array(w, "weights"), nh.from_array(bias, "bias")],
     )
     model = h.make_model(graph, opset_imports=[h.make_opsetid("", 12)], ir_version=8)
-    lower = Lower(model, device)
+    lower = Lower(model, device, bits)
     assert lower.convert() == [dict(name="head", m=m, k=k, n=n)]
     return model
 
 
 class TestW4A8(unittest.TestCase):
+    def test_w4a16(self):
+        rng = np.random.default_rng(16)
+        n, k = 512, 192
+        w = rng.normal(0, 0.04, (n, k)).astype(np.float32)
+        x = rng.normal(size=(16, k)).astype(np.float32)
+        x[0, :] = 0
+        x[1, 0] = 32
+        bias = np.zeros(n, np.float32)
+        q, s, c = quantize(w, refine=True)
+        host = project_model(w, 16, bias, False, 16)
+        self.assertNotIn("Round", {op.op_type for op in host.graph.node})
+        opts = ort.SessionOptions()
+        opts.intra_op_num_threads = 2
+        opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
+        y = ort.InferenceSession(host.SerializeToString(), opts, providers=["CPUExecutionProvider"]).run(None, {"x": x})[0]
+        expected = golden(x.astype(np.float16), q, s, c, 16).astype(np.float16).astype(np.float32)
+        self.assertLess(np.linalg.norm(y - expected) / np.linalg.norm(expected), 1e-4)
+        device = project_model(w, 16, bias, True, 16).graph
+        tensors = {t.name: t.raw_data for t in device.initializer}
+        op, = [node for node in device.node if node.op_type == "X90W4A16"]
+        for name, old, stride in zip(op.input[1:], pack(q, s, c, 8), (32, 4), strict=True):
+            self.assertEqual(tensors[name], reorder(old.tobytes(), k // 64, stride))
+
+    def test_no_mixed_packages(self):
+        manifest = {"e0": dict(projections=0), "h0": dict(projections=1)}
+        self.assertEqual(activation_bits(manifest), 8)
+        manifest["mp"] = dict(projections=3, activation_bits=16)
+        with self.assertRaises(ValueError):
+            activation_bits(manifest)
+        manifest["h0"]["activation_bits"] = 16
+        self.assertEqual(activation_bits(manifest), 16)
+
     def test_wide_input_and_partial_output_tile(self):
         # Three K pieces like down_proj, plus an incomplete N tile like lm_head.
         rng = np.random.default_rng(82)

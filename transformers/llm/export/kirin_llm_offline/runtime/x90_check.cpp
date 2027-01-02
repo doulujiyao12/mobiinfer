@@ -227,10 +227,10 @@ int main(int argc, char** argv) {
     if (argc < 3) {
         std::cerr << "Usage: x90_check --devices | --devices-w4 | ROOT --decode IDS | ROOT [--linear] GRAPH [GRAPH ...]"
                   << " | ROOT --bench-linear REPEATS GRAPH [GRAPH ...] | ROOT --generate IDS TOKENS MiB"
-                  << " | ROOT --w4a8 IDS TOKENS MiB MODE | ROOT --check-w4 GRAPH [GRAPH ...]" << std::endl;
+                  << " | ROOT --w4a8/--w4a16 IDS TOKENS MiB MODE | ROOT --check-w4 GRAPH [GRAPH ...]" << std::endl;
         return 2;
     }
-    const bool w4 = std::string(argv[2]) == "--w4a8";
+    const bool w4 = std::string(argv[2]) == "--w4a8" || std::string(argv[2]) == "--w4a16";
     const bool embedded = std::string(argv[2]) == "--check-w4";
     const bool generateMode = w4 || std::string(argv[2]) == "--generate";
     const bool bench = std::string(argv[2]) == "--bench-linear";

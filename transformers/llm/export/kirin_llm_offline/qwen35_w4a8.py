@@ -1,4 +1,4 @@
-"""Static W4A8 graphs for Qwen3.5-2B and its native MTP predictor on Kirin X90."""
+"""Static W4A8 and W4A16 graphs for Qwen3.5-2B and its native MTP predictor on Kirin X90."""
 
 import argparse
 import gc
@@ -55,9 +55,12 @@ def shape(tensor):
 class Lower:
     """Start from the same frozen graph for both the NPU and CPU reference."""
 
-    def __init__(self, graph, device):
+    def __init__(self, graph, device, bits=8):
         self.model = graph
         self.device = device
+        if bits not in (8, 16):
+            raise ValueError("Expected W4A8 or W4A16")
+        self.bits = bits
         self.nodes = []
         self.constants = []
         self.matrices = []
@@ -94,23 +97,26 @@ class Lower:
                 block = np.pad(block, ((0, -len(block) % 256), (0, 0)))
             q, s, c = quantize(block, refine=True)
             if self.device:
-                packed, meta = pack(q, s, c, 8)
+                packed, meta = pack(q, s, c, self.bits)
                 pieces.append(packed)
                 params.append(meta)
             else:
                 pieces.append(((q.astype(np.float32) + c[..., None]) * s[..., None]).reshape(-1, k))
         a = self.op("Cast", x, to=10)
         if self.device:
-            y = self.op("X90W4A8", a, self.const(np.concatenate(pieces)), self.const(np.concatenate(params)))
+            y = self.op(f"X90W4A{self.bits}", a, self.const(np.concatenate(pieces)), self.const(np.concatenate(params)))
         else:
-            a = self.reshape(self.op("Cast", a, to=1), [m, k // 64, 64])
-            peak = self.op("ReduceMax", self.op("Abs", a), axes=[2], keepdims=1)
-            peak = self.op("Max", peak, self.const(np.float32(1e-10)))
-            maximum = self.const(np.float32(127.0))
-            code = self.op("Round", self.op("Div", self.op("Mul", a, maximum), peak))
-            deq = self.op("Mul", code, self.op("Div", peak, maximum))
+            a = self.op("Cast", a, to=1)
+            if self.bits == 8:
+                a = self.reshape(a, [m, k // 64, 64])
+                peak = self.op("ReduceMax", self.op("Abs", a), axes=[2], keepdims=1)
+                peak = self.op("Max", peak, self.const(np.float32(1e-10)))
+                maximum = self.const(np.float32(127.0))
+                code = self.op("Round", self.op("Div", self.op("Mul", a, maximum), peak))
+                deq = self.op("Mul", code, self.op("Div", peak, maximum))
+                a = self.reshape(deq, [m, k])
             mat = self.const(np.ascontiguousarray(np.concatenate(pieces).T))
-            y = self.op("Cast", self.op("MatMul", self.reshape(deq, [m, k]), mat), to=10)
+            y = self.op("Cast", self.op("MatMul", a, mat), to=10)
         out = self.op("Cast", y, to=1)
         return self.cut(out, 0, n) if padded != n else out
 
@@ -212,13 +218,13 @@ def embedding_graph(root, name):
     ref_run(root, {"token": sample[0].numpy()}, outs)
 
 
-def compile_graph(root, sdk, headers, *, compact_build=None, io_options=()):
+def compile_graph(root, sdk, headers, *, compact_build=None, io_options=(), bits=8):
     folder = compact_build if compact_build is not None else root / "build"
     folder.mkdir(parents=True)
     embedding = root.name.startswith("e")
     source = "embedding.cpp" if embedding else "linear.cpp"
     shutil.copyfile(OPS / source, folder / source)
-    _, omg, env = project(sdk, headers, folder, 8, None, None, None, embedding=embedding)
+    _, omg, env = project(sdk, headers, folder, bits, None, None, None, embedding=embedding)
     configure_linker(folder, sdk, env, compact=compact_build is not None)
     entry = json.loads((root / "manifest.json").read_text())
     inputs = ";".join(p["name"] + ":" + ",".join(map(str, p["shape"])) for p in entry["inputs"])
@@ -286,12 +292,12 @@ def freeze(root, name, hf):
     print("Frozen", name, flush=True)
 
 
-def lower(root, device):
+def lower(root, device, bits=8):
     if root.name.startswith("att"):
         shutil.copyfile(root / "float.onnx", root / ("model.onnx" if device else "host.onnx"))
         (root / "matrices.json").write_text("[]")
         return
-    lowerer = Lower(onnx.load(root / "float.onnx"), device)
+    lowerer = Lower(onnx.load(root / "float.onnx"), device, bits)
     matrices = lowerer.convert()
     path = root / ("model.onnx" if device else "host.onnx")
     onnx.save(lowerer.model, path)
@@ -303,7 +309,7 @@ def lower(root, device):
     print("Bound", root.name, device, len(matrices), flush=True)
 
 
-def audit(root, sdk, device):
+def audit(root, sdk, device, bits=8):
     graph = onnx.load(root / "model.onnx").graph
     folder = root / "build"
     omc = folder / "model.omc"
@@ -316,10 +322,14 @@ def audit(root, sdk, device):
     data = omc.read_bytes()
     for obj in kernels:
         asm = subprocess.check_output([sdk / "tools/bisheng_compiler/bin/llvm-objdump", "-d", obj], text=True)
-        instruction = "VCVTIF.s42f16" if embedding else "MMAD.s8s4"
-        if instruction not in asm or obj.read_bytes() not in data:
+        instruction = "VCVTIF.s42f16" if embedding or bits == 16 else "MMAD.s8s4"
+        if instruction not in asm or obj.read_bytes() not in data or (bits == 16 and "MMAD.s8s4" in asm):
             raise ValueError(obj)
-    weights = {n.input[i] for n in graph.node if n.op_type in ("X90W4A8", "X90W4Embedding") for i in (1, 2)}
+    expected = "X90W4Embedding" if embedding else f"X90W4A{bits}"
+    operators = {n.op_type for n in graph.node if n.op_type.startswith("X90")}
+    if operators != (set() if root.name.startswith("att") else {expected}):
+        raise ValueError(f"Unexpected operators in {root}: {operators}")
+    weights = {n.input[i] for n in graph.node if n.op_type == expected for i in (1, 2)}
     for value in graph.initializer:
         if value.name in weights:
             if value.raw_data not in data:
@@ -349,6 +359,7 @@ def main():
     parser.add_argument("--model", type=Path, default=Path("/temp/models/Qwen3.5-2B"))
     parser.add_argument("--sdk", type=Path, default=Path(os.getenv("SDK", SDK)))
     parser.add_argument("--headers", type=Path, default=Path(HEADERS))
+    parser.add_argument("--activation-bits", choices=(8, 16), type=int, default=8)
     parser.add_argument("name", choices=sorted(set(GRAPHS + PAGED_GRAPHS)))
     stages = ["freeze", "model", "compile", "host", "audit"]
     parser.add_argument("--stages", nargs="+", default=stages, choices=stages)
@@ -385,18 +396,18 @@ def main():
             else:
                 freeze(root, args.name, hf)
         elif stage == "compile":
-            compile_graph(root, args.sdk, args.headers)
+            compile_graph(root, args.sdk, args.headers, bits=args.activation_bits)
         elif stage in ("host", "model"):
             if args.name.startswith("e"):
                 continue
-            lower(root, stage == "model")
+            lower(root, stage == "model", args.activation_bits)
             gc.collect()
             if stage == "host":
                 entry = json.loads((root / "manifest.json").read_text())
                 a = np.load(root / "float.npz")
                 ref_run(root, {p["name"]: a[p["name"]] for p in entry["inputs"]}, [p["name"] for p in entry["outputs"]])
         elif stage == "audit":
-            audit(root, args.sdk, args.compiler_work_dir / "device" / args.name)
+            audit(root, args.sdk, args.compiler_work_dir / "device" / args.name, args.activation_bits)
         else:
             raise ValueError(stage)
 

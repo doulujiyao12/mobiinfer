@@ -41,6 +41,8 @@ struct BackendOptions {
     // For embedded PC graphs, retain all successful loads across phase boundaries.
     // Explicit release, reconfiguration and destruction still free the entire set.
     bool keepResident = false;
+    // PC only. Reconstruct the verified W4A16 OMC from the original W4A8 download.
+    bool repackW4A16 = false;
 };
 
 // Optional caller policy; zero keeps the model package's value. KV is separate.

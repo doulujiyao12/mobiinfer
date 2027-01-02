@@ -4,7 +4,7 @@ The PC plugin shares the phone SDK v1 request layout and provides its own entry 
 
 ## Build and stage
 
-From the engine repository root, set `OH` to the OpenHarmony native SDK, `APP` to the app root and `OUT` to a writable staging directory. The device directory must come from the paged X90 export described in `QWEN35_PAGED.md`. The package directory must be new. Set `X90_COMPACT_PATH` and `X90_CONTROLS` as described below before building the v4 plugin. Omitting both builds a smaller plugin without alternate graphs or synthetic checks.
+From the engine repository root, set `OH` to the OpenHarmony native SDK, `APP` to the app root and `OUT` to a writable staging directory. The device directory must come from the paged X90 export described in `QWEN35_PAGED.md`. The package directory must be new. For v5, prepare `X90_W4A16_PATH` and `X90_CONTROLS` as described below before running build.sh. A build without the upgrade still supports standalone W4A16 models. It runs old W4A8 packages at their original precision.
 
 ```sh
 export OUT="$(mktemp -d)"
@@ -15,11 +15,31 @@ export EXPORT=transformers/llm/export/kirin_llm_offline
 python "$EXPORT/package_pc_npu.py" "$PAGED/device" "$OUT/model" --model "$QWEN35"
 ```
 
-The staging script verifies graph asset digests and generates the app config and binary tokenizer. Only the contents of `model/` belong in [the ModelScope repository](https://www.modelscope.cn/models/fengerhu1/Qwen3.5-2B-X90-W4A8-Paged). The app accesses it anonymously.
+The staging script verifies graph asset digests and generates the app config and binary tokenizer. The app still downloads the [original W4A8 package](https://www.modelscope.cn/models/fengerhu1/Qwen3.5-2B-X90-W4A8-Paged). Keep that release intact. Standalone W4A16 packages use `kirin_x90_paged_w4a16_v1` and load directly.
+
+## X90 resident v5
+
+The PC app defaults to W4A16 for the existing W4A8 download when the plugin includes the upgrade. Each projection graph is reconstructed once on demand in a temporary private buffer. The plugin stores instructions, descriptors and a table for rearranging the packed INT4 and FP16 metadata. Both source and output CRCs must match before NNRT sees the buffer. The token embeddings and attention graphs are shared. An incompatible download fails with `step=repack_w4a16`. The plugin never overwrites a downloaded file. For W4A8 experiments only, set `activation_bits` to 8 in a separate copy of the original W4A8 config. The W4A16 package rejects this override.
+
+Use the original compiler workspace for `OLD_EXPORT`, its downloaded PC model for `OLD_MODEL`, the matching source checkpoint for `QWEN35`, and a new export path for `PAGED`. The new workspace references the original frozen graphs. The packaged device and app directories are self-contained. The controls come from x90_ops/build_controls.py as in the v4 section.
+
+```bash
+export EXPORT="$PWD/transformers/llm/export/kirin_llm_offline"
+export OUT="$(mktemp -d)"
+W4A8_EXPORT="$OLD_EXPORT" ACTIVATION_BITS=16 bash "$EXPORT/build_qwen35_w4a8.sh" "$PAGED" "$QWEN35"
+python "$EXPORT/package_pc_npu.py" "$PAGED/device" "$OUT/model" --model "$QWEN35"
+export X90_W4A16_PATH="$OUT/w4a16.bin"
+python "$EXPORT/package_x90_w4a16.py" "$OLD_EXPORT" "$OLD_MODEL" "$OUT/model" "$X90_W4A16_PATH"
+g++ -std=c++17 -O2 -I"$EXPORT/runtime" project/harmony/pc_npu/test_w4a16.cpp -lz -o "$OUT/compare"
+"$OUT/compare" "$X90_W4A16_PATH" "$PAGED/device/graphs.txt" "$OLD_MODEL" "$OUT/model"
+bash project/harmony/pc_npu/build.sh
+```
+
+Use the copy commands above to update the App. Check `activation=w4a16 weights=repack_w4a8` for a reused download, or `weights=direct` for a standalone package. On rejection at every target width, only the W4A16 synthetic probe runs in W4A16 mode. The five real graph probes still test their executor construction. The first successful executor and first successful RunSync have separate log entries.
 
 ## Host verification
 
-Use the same export's ONNX reference graphs and manifests under `PAGED`. The test library links the production PC plugin with an ONNX callback in place of NNRT. It checks loading the staged package, history, reservation, cancellation, UTF-8 streaming and final output. Test the compiled OMC graphs on X90 separately.
+Use the same export's ONNX reference graphs and manifests under `PAGED`. The test library links the production PC plugin with an ONNX callback in place of NNRT. It checks loading the staged package, history, reservation, cancellation, UTF-8 streaming and final output. Test the compiled OMC graphs on X90 separately. With X90_W4A16_PATH set, use PC_TEST_REPACK=1 with the old config and PC_TEST_REPACK=0 with the direct config to check precision selection. The separate compare executable checks actual OMC reconstruction.
 
 ```sh
 bash project/harmony/pc_npu/build_host_test.sh
@@ -31,7 +51,7 @@ python "$EXPORT/replay_qwen35_x90.py" --root "$PAGED" --pc-library "$OUT/pc_test
 
 ## Executor failures on X90
 
-The App uses `keepResident` for all successfully loaded graphs, including across image, prefill and decode phases. It ignores the old file budget in existing downloads. Use `X90_KEEP_RESIDENT=1` with the rebuilt W4A8 CLI to exercise this cache policy. The app additionally selects the prefill tile width automatically. NNRT can retry the same embedded OMC through a read-only mapped buffer if file-based executor construction returned null. The phone backend retains its bounded cache.
+The App uses `keepResident` for all successfully loaded graphs, including across image, prefill and decode phases. It ignores the old file budget in existing downloads. Use `X90_KEEP_RESIDENT=1` with the rebuilt W4 CLI to exercise this cache policy. The app additionally selects the prefill tile width automatically. NNRT can retry the same embedded OMC through a read-only mapped buffer if file-based executor construction returned null. The phone backend retains its bounded cache.
 
 With the host test library built, run the command below from the engine repository root. Failure injection exists only in the test library. The second request after chat reset should reuse the selected four-row path and report `graph_loads=0`.
 

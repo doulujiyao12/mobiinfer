@@ -11,7 +11,11 @@ thread_local Forward callback = nullptr;
 class FaultReplay final : public Backend {
 public:
     explicit FaultReplay(Forward fn) : replay(fn) {}
-    void configure(const BackendOptions& options) override { assert(options.keepResident); }
+    void configure(const BackendOptions& options) override {
+        assert(options.keepResident);
+        if (const char* repack = std::getenv("PC_TEST_REPACK"))
+            assert(options.repackW4A16 == (std::string(repack) == "1"));
+    }
     void releaseGraphs() override {}
     void release() override { assert(false && "a PC request must not drop the model cache"); }
     bool isResident(const std::string& name) const override { return cached.count(name) != 0; }

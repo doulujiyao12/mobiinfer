@@ -39,6 +39,21 @@ EOF
     done
     extra+=(-DKIRIN_X90_PROBES "$asm")
 fi
+if [[ -n "${X90_W4A16_PATH:-}" ]]; then
+    test -s "$X90_W4A16_PATH"
+    cat > "$OUT/w4a16.S" <<EOF
+.section .rodata
+.global x90_w4a16_begin, x90_w4a16_length
+.hidden x90_w4a16_begin, x90_w4a16_length
+x90_w4a16_begin:
+.incbin "$(realpath "$X90_W4A16_PATH")"
+x90_w4a16_end:
+.balign 4
+x90_w4a16_length:
+.long x90_w4a16_end - x90_w4a16_begin
+EOF
+    extra+=(-DKIRIN_X90_W4A16 "$OUT/w4a16.S" -lz)
+fi
 if [[ -n "${X90_COMPACT_PATH:-}" ]]; then
     test -s "$X90_COMPACT_PATH"
     cat > "$OUT/compact.S" <<EOF

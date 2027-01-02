@@ -27,6 +27,11 @@
 #include <sys/mman.h>
 #include <unistd.h>
 #include "X90HiAi.hpp"
+#ifdef KIRIN_X90_W4A16
+#include "X90W4A16.hpp"
+extern "C" const uint8_t x90_w4a16_begin[];
+extern "C" const uint32_t x90_w4a16_length;
+#endif
 #ifdef KIRIN_X90_COMPACT
 #include "X90Compact.hpp"
 extern "C" const uint8_t x90_compact_begin[];
@@ -371,6 +376,37 @@ private:
     std::set<std::string> preferBuffer;
     X90HiAi pcApi;
     std::string apiStatus;
+#ifdef KIRIN_X90_W4A16
+    DeviceGraph* loadW4A16(const Graph& g, std::string& error, bool cacheKv) {
+        const auto start = Clock::now();
+        X90W4A16::Record r{};
+        auto* payload = X90W4A16::find(x90_w4a16_begin, x90_w4a16_length, g.name, r);
+        OfflineBuffer input, output;
+        const char* reason = nullptr;
+        if (!payload || !options.keepResident || !g.weightDir.empty()) {
+            reason = "missing_or_invalid_record";
+        } else if (!input.map(g.path, r.originalSize)) {
+            reason = "source_map_or_size";
+        } else {
+            output.size = r.size;
+            output.data = mmap(nullptr, output.size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            reason = output.data == MAP_FAILED
+                         ? "allocation_failed"
+                         : X90W4A16::restore(r, payload, static_cast<const uint8_t*>(input.data), input.size,
+                                             static_cast<uint8_t*>(output.data), output.size);
+        }
+        if (reason) {
+            error = "step=repack_w4a16 graph=" + g.name + " reason=" + reason +
+                    " expected_bytes=" + std::to_string(r.originalSize) + " output_bytes=" + std::to_string(r.size);
+            if (diagnosticsEnabled()) log("[FULL_NPU] level=error " + error);
+            return nullptr;
+        }
+        if (diagnosticsEnabled())
+            log("[FULL_NPU] graph=" + g.name + " level=verified_omc original_crc=ok output_crc=ok variant=w4a16" +
+                " repack_ms=" + std::to_string(elapsedMs(start)));
+        return loadOnce(g, error, cacheKv, true, output.data, output.size, "w4a16");
+    }
+#endif
 #ifdef KIRIN_X90_COMPACT
     bool preferCompact = false;
     DeviceGraph* loadCompact(const Graph& g, std::string& error, bool cacheKv) {
@@ -412,6 +448,11 @@ private:
             }
             return loadOnce(g, error, cacheKv, true, g.probeData, g.probeBytes, "probe");
         }
+#endif
+#ifdef KIRIN_X90_W4A16
+        // Embedding and paged attention have identical OMCs in both packages.
+        if (options.repackW4A16 && g.name.compare(0, 3, "att") != 0 && g.name.compare(0, 1, "e") != 0)
+            return loadW4A16(g, error, cacheKv);
 #endif
 #ifdef KIRIN_X90_COMPACT
         // Once proven usable, avoid two rejected builds on each subsequent

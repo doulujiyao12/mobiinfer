@@ -1,4 +1,4 @@
-"""Validate and seal a Kirin X90 W4A8 device directory after export."""
+"""Validate and seal a Kirin X90 W4A8 or W4A16 device directory after export."""
 
 import argparse
 import hashlib
@@ -89,11 +89,26 @@ def inspect_graph(root, name):
     else:
         count = {"d": 25, "v": 25, "h": 1, "f": 1, "e": 0}[name[0]]
     if n != count:
-        raise ValueError(f"Missing W4A8 bindings for {name}")
+        raise ValueError(f"Missing W4 bindings for {name}")
     model = device / "model.omc"
     if not model.samefile(graph / "build/model.omc") and digest(model) != digest(graph / "build/model.omc"):
         raise ValueError(f"Stale OMC for {name}")
-    return dict(bytes=model.stat().st_size, npu_partitions=1, projections=n, int4_lookup=name.startswith("e"))
+    info = dict(bytes=model.stat().st_size, npu_partitions=1, projections=n, int4_lookup=name.startswith("e"))
+    if n:
+        kernels = graph / "build/kernel_meta"
+        bits = [b for b in (8, 16) if any(kernels.glob(f"te_x90w4a{b}_*.o"))]
+        if len(bits) != 1:
+            raise ValueError(f"Missing or mixed projection kernels for {name}")
+        info["activation_bits"] = bits[0]
+    return info
+
+
+def activation_bits(manifest):
+    # Original W4A8 packages predate the precision field.
+    bits = {v.get("activation_bits", 8) for v in manifest.values() if v["projections"]}
+    if bits not in ({8}, {16}):
+        raise ValueError("Missing or mixed X90 activation precision")
+    return bits.pop()
 
 
 def package(root, model):
@@ -106,8 +121,10 @@ def package(root, model):
         if not (device / name).is_file():
             raise FileNotFoundError(device / name)
     manifest = {name: inspect_graph(root, name) for name in graphs}
+    bits = activation_bits(manifest)
     write_vocab(model / "tokenizer.json", device / "vocab.bin")
-    shutil.copyfile(HERE / "runtime/run_w4a8.sh", device / "run.sh")
+    script = (HERE / "runtime/run_w4a8.sh").read_text()
+    (device / "run.sh").write_text(script.replace("--w4a8", f"--w4a{bits}"))
     shutil.copyfile(HERE / ("QWEN35_PAGED.md" if paged else "QWEN35_W4A8.md"), device / "README.md")
     (device / "graphs.txt").write_text("\n".join(graphs) + "\n")
     (device / "models.json").write_text(json.dumps(manifest, indent=2) + "\n")

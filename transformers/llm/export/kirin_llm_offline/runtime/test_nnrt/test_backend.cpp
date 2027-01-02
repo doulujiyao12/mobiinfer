@@ -11,6 +11,19 @@
 #include <unistd.h>
 #include <vector>
 
+#ifdef KIRIN_X90_W4A16
+// One metadata span. Prefix "fixture" becomes "FixturE", followed by
+// interleaved 128-byte scale/correction blocks and a new one-byte suffix.
+extern "C" const uint8_t x90_w4a16_begin[] = {
+    88, 57, 48, 65, 49, 100, 48, 97, 0, 0, 0, 0, 0, 7, 4, 0, 0, 220, 175,
+    75, 104, 7, 0, 0, 0, 0, 4, 0, 0, 8, 4, 0, 0, 87, 231, 112, 144, 7,
+    0, 0, 0, 1, 0, 0, 0, 16, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0,
+    1, 0, 0, 0, 4, 0, 0, 0, 120, 156, 115, 203, 172, 40, 41, 45, 114, 85, 4,
+    0, 14, 0, 2, 233,
+};
+extern "C" const uint32_t x90_w4a16_length = sizeof(x90_w4a16_begin);
+#endif
+
 #ifdef KIRIN_X90_COMPACT
 #include "X90Compact.hpp"
 // One d0a record, unchanged weight bytes "ixtur", compressed prefix/suffix "FE".
@@ -72,7 +85,17 @@ OH_NNCompilation* OH_NNCompilation_ConstructWithOfflineModelFile(const char* pat
     return result;
 }
 OH_NNCompilation* OH_NNCompilation_ConstructWithOfflineModelBuffer(const void* buffer, size_t n) {
-    assert(n == 7 && (!std::memcmp(buffer, "fixture", n) || !std::memcmp(buffer, "FixturE", n)));
+#ifdef KIRIN_X90_W4A16
+    if (n == 1032) {
+        const auto* bytes = static_cast<const uint8_t*>(buffer);
+        assert(!std::memcmp(bytes, "FixturE", 7) && bytes[n - 1] == '!');
+        for (int i = 0; i < 1024; ++i)
+            assert(bytes[7 + i] == i / 256 + 4 * ((i / 128) % 2));
+    } else
+#endif
+    {
+        assert(n == 7 && (!std::memcmp(buffer, "fixture", n) || !std::memcmp(buffer, "FixturE", n)));
+    }
     auto* result = new OH_NNCompilation;
     result->buffer = buffer;
     return result;
@@ -312,6 +335,34 @@ int main(int argc, char** argv) {
     backend->release();
     assert(liveExecutors == 0);
 #endif
+#endif
+#ifdef KIRIN_X90_W4A16
+    {
+        backend->configure({1, 1, 0, false, true, true});
+        graph.name = "llm_decode_d0a";
+        error.clear();
+        const int count = compilationsDestroyed;
+        assert(!backend->probe(graph, error) && error.find("source_map_or_size") != std::string::npos);
+        assert(compilationsDestroyed == count);
+        {
+            std::ofstream stream(path, std::ios::binary | std::ios::app);
+            for (int i = 0; i < 8; ++i)
+                stream << std::string(128, static_cast<char>(i));
+        }
+        error.clear();
+        failure = "file_only";
+        assert(backend->probe(graph, error) && backend->probe(graph, error));
+        assert(compilationsDestroyed == count + 1 && liveExecutors == 1);
+        assert(logs.find("source=w4a16") != std::string::npos);
+        graph.name = "p0b";
+        assert(!backend->probe(graph, error) && error.find("missing_or_invalid_record") != std::string::npos);
+        assert(compilationsDestroyed == count + 1 && liveExecutors == 1);
+        backend->release();
+        graph.name = "llm_decode_d0a";
+        std::ofstream(path, std::ios::binary | std::ios::in).put('F');
+        assert(!backend->probe(graph, error) && error.find("source_mismatch") != std::string::npos);
+        assert(compilationsDestroyed == count + 1);
+    }
 #endif
     unlink(path);
     return 0;

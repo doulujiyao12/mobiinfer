@@ -184,6 +184,7 @@ struct Session {
     std::string root, mode, agent;
     Device device;
     int prefillTile = X90W4::kTile;
+    bool useW4A16 = false;
     std::unique_ptr<Tokenizer> tok;
     std::vector<std::string> turns;
     Buffer lastImage;
@@ -217,6 +218,8 @@ struct Session {
             {"mixed", x90_mixed_model, x90_mixed_model_size, x90_mixed_x, x90_mixed_y, 240, "slice"},
         };
         for (const auto& control : checks) {
+            if (useW4A16 && std::strcmp(control.name, "w4a16") != 0)
+                continue;
             if (device.stopped())
                 break;
             std::string details;
@@ -225,7 +228,7 @@ struct Session {
             trace("control=" + std::string(control.name) + " result=" + result + " " + details);
         }
 #endif
-        // Single W4A8, small multi-projection, attention and embedding controls.
+        // Single projection, small multi-projection, attention and embedding controls.
         for (const auto* name : {"h0", "mp", "p0b", "att1", "e0"}) {
             if (device.stopped())
                 break;
@@ -274,11 +277,12 @@ struct Session {
             tried += (tried.empty() ? "" : " -> ") + std::string(name);
         }
         message = "OH_NNExecutor_Construct failed before embedding on " + tried + evidence;
+        message += useW4A16 ? " activation=w4a16" : " activation=w4a8";
         controls(message);
 #ifdef __OHOS__
         // This summary has graph IDs, SDK status and counters only. Emit it
         // even when the app's optional stderr capture is off.
-        OH_LOG_Print(LOG_APP, LOG_ERROR, 0x0000, "MobiPcNpu", "x90-resident-v4 %{public}s", message.c_str());
+        OH_LOG_Print(LOG_APP, LOG_ERROR, 0x0000, "MobiPcNpu", "x90-resident-v5 %{public}s", message.c_str());
 #endif
         return false;
     }
@@ -286,7 +290,7 @@ struct Session {
     bool load(const std::string& config, std::string& message) {
         unload();
         const auto now = std::chrono::system_clock::now().time_since_epoch();
-        trace("load runtime=x90-resident-v4 policy=keep_until_unload unix_ms=" +
+        trace("load runtime=x90-resident-v5 policy=keep_until_unload unix_ms=" +
               std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(now).count()));
         auto slash = config.rfind('/');
         if (slash == std::string::npos || config.substr(slash) != "/config.json") {
@@ -297,10 +301,27 @@ struct Session {
         std::string json((std::istreambuf_iterator<char>(input)), {});
         rapidjson::Document doc;
         doc.Parse(json.c_str());
-        if (!doc.IsObject() || !doc.HasMember("format") || !doc["format"].IsString() ||
-            std::strcmp(doc["format"].GetString(), "kirin_x90_paged_w4a8_v1") != 0) {
-            message = "select the Kirin X90 paged W4A8 model";
+        const std::string format = doc.IsObject() && doc.HasMember("format") && doc["format"].IsString()
+                                       ? doc["format"].GetString() : "";
+        const bool direct = format == "kirin_x90_paged_w4a16_v1";
+        if (!direct && format != "kirin_x90_paged_w4a8_v1") {
+            message = "select the Kirin X90 paged W4A16 or W4A8 model";
             return false;
+        }
+#ifdef KIRIN_X90_W4A16
+        constexpr bool canRepack = true;
+#else
+        constexpr bool canRepack = false;
+#endif
+        useW4A16 = direct || canRepack;
+        if (doc.HasMember("activation_bits")) {
+            const auto& bits = doc["activation_bits"];
+            if (!bits.IsInt() || (bits.GetInt() != 8 && bits.GetInt() != 16) ||
+                (direct && bits.GetInt() != 16) || (!direct && !canRepack && bits.GetInt() == 16)) {
+                message = "activation_bits incompatible with X90 package or plugin";
+                return false;
+            }
+            useW4A16 = bits.GetInt() == 16;
         }
         mode = doc.HasMember("decode") && doc["decode"].IsString() ? doc["decode"].GetString() : "mtp";
         if (mode != "mtp" && mode != "block" && mode != "mtp1" && mode != "lookup" && mode != "greedy") {
@@ -315,7 +336,8 @@ struct Session {
 #else
         constexpr const char* compact = "disabled";
 #endif
-        trace("mode=" + mode + " alternate=" + compact);
+        trace("mode=" + mode + " activation=" + (useW4A16 ? "w4a16" : "w4a8") +
+              " weights=" + (direct ? "direct" : useW4A16 ? "repack_w4a8" : "original") + " alternate=" + compact);
         device.nn = createNnrtBackend(trace, [this] { return device.traceLoad; });
         if (!device.nn) {
             message = "NNRT unavailable";
@@ -324,6 +346,7 @@ struct Session {
         BackendOptions options;
         // Ignore the old 2048 MiB file budget in existing PC downloads.
         options.keepResident = true;
+        options.repackW4A16 = useW4A16 && !direct;
         options.incrementalKv = false;
         device.nn->configure(options);
         Graph probe;

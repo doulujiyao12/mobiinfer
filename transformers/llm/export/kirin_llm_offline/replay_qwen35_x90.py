@@ -105,7 +105,7 @@ if __name__ == "__main__":
     parser.add_argument("--prompt", type=Path)
     parser.add_argument("--decode", type=Path)
     parser.add_argument("--replay", action="store_true")
-    parser.add_argument("--w4a8", choices=("greedy", "block", "lookup", "mtp", "mtp1"))
+    parser.add_argument("--w4a8", "--w4a16", choices=("greedy", "block", "lookup", "mtp", "mtp1"))
     parser.add_argument("--pc-library", type=Path, help="Host-only test library built by pc_npu/build_host_test.sh")
     parser.add_argument("--pc-config", type=Path, help="Packaged X90 config.json")
     args = parser.parse_args()
