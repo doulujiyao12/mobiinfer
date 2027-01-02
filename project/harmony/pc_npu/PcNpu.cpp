@@ -4,6 +4,7 @@
 #include "Utf8Stream.hpp"
 #include "PcImage.hpp"
 #include "PcControls.hpp"
+#include "PcQuality.hpp"
 #include "rapidjson/document.h"
 #include "tokenizer/tokenizer.hpp"
 #include <mutex>
@@ -97,6 +98,13 @@ void trace(const std::string& message) {
 
 class Device final : public Backend {
 public:
+    PcQuality::Check quality;
+    bool testing = false;
+    std::string evidence;
+    int checks = 0;
+    double hotMs = 0;
+    size_t hotCalls = 0;
+    double familyMs[26] = {};
     std::unique_ptr<Backend> nn;
     uint64_t request = 0;
     std::string diagnostic, rejected;
@@ -105,6 +113,11 @@ public:
     size_t loads = 0, hits = 0;
     void beginAttempt() {
         loads = hits = 0;
+        checks = 0;
+        hotCalls = 0;
+        hotMs = 0;
+        std::fill_n(familyMs, 26, 0.);
+        evidence.clear();
         diagnostic.clear();
         rejected.clear();
     }
@@ -131,12 +144,40 @@ public:
         else
             ++hits;
         traceLoad = traceLoad || pendingFirstRun.count(g.name);
+        const auto start = std::chrono::steady_clock::now();
         bool ok = nn->run(g, inputs, outputs, error);
+        if (!traceLoad) {
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+            hotMs += ms;
+            if (testing) {
+                const char key = g.name.compare(0, 11, "llm_decode_") == 0 ? g.name[11] : g.name[0];
+                if (key >= 'a' && key <= 'z')
+                    familyMs[key - 'a'] += ms;
+            }
+            ++hotCalls;
+        }
         if (ok && traceLoad) {
             pendingFirstRun.erase(g.name);
             trace("graph=" + g.name + " level=run_ok");
         }
         traceLoad = false;
+        if (ok && quality.enabled) {
+            std::string record;
+            const bool valid = quality.inspect(g, inputs, outputs, record);
+            quality.failed |= !valid;
+            if (!record.empty() || !valid) {
+                ++checks;
+                record = "graph=" + g.name + " quality=" + (valid ? "ok" : "mismatch") + record;
+                trace(record);
+                if (testing && evidence.size() < 8192)
+                    evidence += record + "\n";
+            }
+            if (!valid && !testing) {
+                ok = false;
+                error = "step=check_numeric " + record;
+                rejected = g.name.find("llm_decode_") == 0 ? g.name.substr(11) : g.name;
+            }
+        }
         if (!ok) {
             if (executorConstructionFailed(error))
                 rejected = g.name.find("llm_decode_") == 0 ? g.name.substr(11) : g.name;
@@ -199,6 +240,8 @@ struct Session {
     void unload() {
         reset();
         tok.reset();
+        device.quality.begin(false, {});
+        device.beginAttempt();
         device.nn.reset();
         device.pendingFirstRun.clear();
         device.request = 0;
@@ -282,7 +325,7 @@ struct Session {
 #ifdef __OHOS__
         // This summary has graph IDs, SDK status and counters only. Emit it
         // even when the app's optional stderr capture is off.
-        OH_LOG_Print(LOG_APP, LOG_ERROR, 0x0000, "MobiPcNpu", "x90-resident-v5 %{public}s", message.c_str());
+        OH_LOG_Print(LOG_APP, LOG_ERROR, 0x0000, "MobiPcNpu", "x90-resident-v6 %{public}s", message.c_str());
 #endif
         return false;
     }
@@ -290,7 +333,7 @@ struct Session {
     bool load(const std::string& config, std::string& message) {
         unload();
         const auto now = std::chrono::system_clock::now().time_since_epoch();
-        trace("load runtime=x90-resident-v5 policy=keep_until_unload unix_ms=" +
+        trace("load runtime=x90-resident-v6 policy=keep_until_unload unix_ms=" +
               std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(now).count()));
         auto slash = config.rfind('/');
         if (slash == std::string::npos || config.substr(slash) != "/config.json") {
@@ -324,6 +367,12 @@ struct Session {
             useW4A16 = bits.GetInt() == 16;
         }
         mode = doc.HasMember("decode") && doc["decode"].IsString() ? doc["decode"].GetString() : "mtp";
+        // v1 downloads preset MTP. On X90 W4A16, each verification also
+        // transfers four recurrent snapshots per layer. Default to one row.
+        if (useW4A16 && mode == "mtp")
+            mode = "block";
+        if (doc.HasMember("pc_decode") && doc["pc_decode"].IsString())
+            mode = doc["pc_decode"].GetString();
         if (mode != "mtp" && mode != "block" && mode != "mtp1" && mode != "lookup" && mode != "greedy") {
             message = "unsupported decode mode";
             return false;
@@ -370,6 +419,8 @@ struct Session {
             text.erase(pos, std::strlen(kVision));
     }
 
+    bool selfTest(const MobiRequestV1& r, std::string& answer);
+
     bool infer(const MobiRequestV1& r, std::string input, std::string& answer) {
         if (r.operation == MOBI_LOAD)
             return load(input, answer);
@@ -377,6 +428,8 @@ struct Session {
             answer = "no PC-NPU model loaded";
             return false;
         }
+        if (r.operation == MOBI_PC_SELF_TEST)
+            return selfTest(r, answer);
         if (r.operation == MOBI_AGENT_PREFILL) {
             agent = input;
             answer = "ok: PC-NPU prefix stored";
@@ -458,6 +511,17 @@ struct Session {
         using Clock = std::chrono::steady_clock;
         auto begin = Clock::now(), first = begin;
         int generated = 0;
+        int lastId = -1, repeat = 0, maxRepeat = 0;
+        auto progress = [&](const char* phase) {
+            const auto now = Clock::now();
+            const double elapsed = std::chrono::duration<double>(now - first).count();
+            trace(std::string("phase=") + phase + " generated=" + std::to_string(generated) +
+                  " first_ms=" + std::to_string(std::chrono::duration<double, std::milli>(first - begin).count()) +
+                  " decode_tokens_s=" + std::to_string(generated > 1 && elapsed > 0 ? (generated - 1) / elapsed : 0.) +
+                  " max_repeat=" + std::to_string(maxRepeat) + " hot_graph_ms=" + std::to_string(device.hotMs) +
+                  " hot_calls=" + std::to_string(device.hotCalls) + " checks=" + std::to_string(device.checks) +
+                  " graph_loads=" + std::to_string(device.loads) + " cache_hits=" + std::to_string(device.hits));
+        };
         std::string pending;
         auto flush = [&](bool finish) {
             auto piece = takeUtf8(pending, finish);
@@ -472,6 +536,11 @@ struct Session {
                 return;
             if (!generated++)
                 first = Clock::now();
+            repeat = id == lastId ? repeat + 1 : 1;
+            lastId = id;
+            maxRepeat = std::max(maxRepeat, repeat);
+            if (generated == 1 || generated % 8 == 0)
+                progress("generating");
             pending += tok->decode(id);
             flush(false);
         };
@@ -481,14 +550,17 @@ struct Session {
         std::string tried;
         for (;;) {
             device.beginAttempt();
+            device.quality.begin(useW4A16, ids);
             const std::string decode = tile == 1 && mode != "greedy" ? "block" : mode;
             trace("request=" + std::to_string(r.request_id) + " prompt_tokens=" + std::to_string(length) +
                   " prefill_rows=" + std::to_string(mode == "greedy" ? 1 : tile) + " decode=" + decode);
             // Each attempt owns fresh recurrent, KV and draft state. Do not replay
-            // an already streamed prefix, cancellations or numerical/runtime errors.
+            // an already streamed prefix, cancellations or unclassified errors.
             bool ok = X90W4::Runner(device, root, tile).generateTokens(ids, vision, limit, decode, emit);
-            if (device.stopped())
+            if (device.stopped()) {
+                progress("cancelled");
                 return true;
+            }
             if (ok) {
                 prefillTile = tile;
                 break;
@@ -497,7 +569,8 @@ struct Session {
             const bool target =
                 failed.size() == 3 && failed[1] >= '0' && failed[1] <= '5' && (failed[2] == 'a' || failed[2] == 'b');
             const char family = tile == X90W4::kTile ? 'p' : tile == 4 ? 'v' : 'd';
-            if (generated || mode == "greedy" || !target || failed.front() != family) {
+            if (generated || mode == "greedy" || !target || failed.front() != family ||
+                (tile == 1 && device.quality.failed)) {
                 answer =
                     device.diagnostic.empty() ? "graph execution failed or model ports mismatch" : device.diagnostic;
                 if (!tried.empty())
@@ -510,10 +583,11 @@ struct Session {
                 controls(answer);
                 return false;
             }
-            tile = tile == X90W4::kTile ? 4 : 1;
+            tile = tile == X90W4::kTile && !device.quality.failed ? 4 : 1;
             trace("retry failed=" + failed + " next_prefill_rows=" + std::to_string(tile));
         }
         flush(true);
+        progress("complete");
         if (!generated || answer.empty()) {
             answer = "empty generation";
             return false;
@@ -542,6 +616,8 @@ struct Session {
         return true;
     }
 };
+
+#include "PcSelfTest.hpp"
 
 Session& session() {
     static Session state;

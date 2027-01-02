@@ -8,6 +8,7 @@ runtime="$repo/transformers/llm/export/kirin_llm_offline/runtime"
 sdk="$here/../inference_sdk"
 mkdir -p "$OUT"
 extra=()
+source "$here/prefix.sh"
 if [[ -n "${X90_CONTROLS:-}" ]]; then
     controls=$(realpath "$X90_CONTROLS")
     asm="$OUT/controls.S"

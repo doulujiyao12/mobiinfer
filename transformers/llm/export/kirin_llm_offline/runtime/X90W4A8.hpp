@@ -152,6 +152,7 @@ static std::vector<int> lookup(const std::vector<int>& history, int count) {
 
 class Runner {
 public:
+    int rounds = 0, proposed = 0, matched = 0;
     Runner(Backend& backend, const std::string& root, int prefillTile = kTile)
         : mBackend(backend), mRoot(root), mPrefillTile(prefillTile) {}
 
@@ -243,7 +244,8 @@ public:
         int token = best[0];
         history.push_back(token);
         emit(token);
-        int produced = 1, rounds = 0, proposed = 0, matched = 0;
+        int produced = 1;
+        rounds = proposed = matched = 0;
         auto first = Clock::now();
         while (produced < limit && !stop(token)) {
             const int64_t pos = prompt + produced - 1;

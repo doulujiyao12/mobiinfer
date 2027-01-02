@@ -4,7 +4,7 @@ The PC plugin shares the phone SDK v1 request layout and provides its own entry 
 
 ## Build and stage
 
-From the engine repository root, set `OH` to the OpenHarmony native SDK, `APP` to the app root and `OUT` to a writable staging directory. The device directory must come from the paged X90 export described in `QWEN35_PAGED.md`. The package directory must be new. For v5, prepare `X90_W4A16_PATH` and `X90_CONTROLS` as described below before running build.sh. A build without the upgrade still supports standalone W4A16 models. It runs old W4A8 packages at their original precision.
+From the engine repository root, set `OH` to the OpenHarmony native SDK, `APP` to the app root and `OUT` to a writable staging directory. The device directory must come from the paged X90 export described in `QWEN35_PAGED.md`. The package directory must be new. For v6, prepare `X90_W4A16_PATH`, `X90_PREFIX_PATH` and `X90_CONTROLS` as described below before running build.sh. A build without the upgrade still supports standalone W4A16 models. It runs old W4A8 packages at their original precision.
 
 ```sh
 export OUT="$(mktemp -d)"
@@ -17,7 +17,18 @@ python "$EXPORT/package_pc_npu.py" "$PAGED/device" "$OUT/model" --model "$QWEN35
 
 The staging script verifies graph asset digests and generates the app config and binary tokenizer. The app still downloads the [original W4A8 package](https://www.modelscope.cn/models/fengerhu1/Qwen3.5-2B-X90-W4A8-Paged). Keep that release intact. Standalone W4A16 packages use `kirin_x90_paged_w4a16_v1` and load directly.
 
-## X90 resident v5
+## X90 resident v6
+
+The PC plugin defaults to `block` for the shipped W4A16 path. It uses paged prefill with 16-row projection tiles and one-row greedy decode. Set `pc_decode` to `mtp` in a test configuration to opt into speculative decoding. The PC-only `MOBI_PC_SELF_TEST` request uses both schedules without changing the chat, agent prefix or selected schedule. Keep every loaded graph until unload.
+
+Build the reference blob from the matching W4A16 host export. The full release needs this file. Without it, the host and device can still build but the self-test reports missing reference data. The reference is specific to this Qwen3.5-2B export. Regenerate it when changing the model or quantization.
+
+- Ordinary chats with the matching three-token prefix compare the embeddings, first QKV projection and twelve causal residual rows. The stored reference contains three rows per layer. A tied-weight check compares a sampled output logit per available shard with the matching embedding dot product. Only aggregate errors are logged. A gross projection mismatch before streaming retries with one-row prefill and fresh state. A failed retry, embedding mismatch or output-head mismatch returns an error.
+- The fixed self-test also checks the last prompt row, independently feeds the saved final vector to all vocabulary shards, exercises six attention widths with analytic inputs, and runs ViT on synthetic patches. A device build with embedded probes also runs the standalone W4A16 projection. The full report travels in the result callback independently of the bounded log window. Only the fixed fixture emits token IDs.
+- Engineering thresholds are relative L2 of 0.02 for embeddings, 0.1 for first QKV, 0.3 for residuals or sampled vision features, 0.05 for isolated sampled logits, scaled absolute error 0.08 for tied logits and absolute error 0.02 for analytic attention. The greedy token check is exact. Check the first divergence before attributing small token differences to a kernel.
+- Use `block_repeat` and `mtp_repeat` with `loads=0` to compare warm rates. `hot_*_ms` totals only previously executed graphs by family. First use can include graph conversion and executor creation. These short probes do not estimate long-context throughput.
+
+## W4A16 package upgrade introduced in v5
 
 The PC app defaults to W4A16 for the existing W4A8 download when the plugin includes the upgrade. Each projection graph is reconstructed once on demand in a temporary private buffer. The plugin stores instructions, descriptors and a table for rearranging the packed INT4 and FP16 metadata. Both source and output CRCs must match before NNRT sees the buffer. The token embeddings and attention graphs are shared. An incompatible download fails with `step=repack_w4a16`. The plugin never overwrites a downloaded file. For W4A8 experiments only, set `activation_bits` to 8 in a separate copy of the original W4A8 config. The W4A16 package rejects this override.
 
@@ -32,6 +43,8 @@ export X90_W4A16_PATH="$OUT/w4a16.bin"
 python "$EXPORT/package_x90_w4a16.py" "$OLD_EXPORT" "$OLD_MODEL" "$OUT/model" "$X90_W4A16_PATH"
 g++ -std=c++17 -O2 -I"$EXPORT/runtime" project/harmony/pc_npu/test_w4a16.cpp -lz -o "$OUT/compare"
 "$OUT/compare" "$X90_W4A16_PATH" "$PAGED/device/graphs.txt" "$OLD_MODEL" "$OUT/model"
+export X90_PREFIX_PATH="$OUT/quality.bin"
+python "$EXPORT/build_x90_prefix.py" "$PAGED" "$X90_PREFIX_PATH"
 bash project/harmony/pc_npu/build.sh
 ```
 
@@ -43,6 +56,10 @@ Use the same export's ONNX reference graphs and manifests under `PAGED`. The tes
 
 ```sh
 bash project/harmony/pc_npu/build_host_test.sh
+PC_TEST_SELF=1 python "$EXPORT/replay_qwen35_x90.py" --root "$PAGED" --pc-library "$OUT/pc_test.so" \
+  --pc-config "$OUT/model/config.json"
+PC_TEST_CORRUPT=p0a python "$EXPORT/replay_qwen35_x90.py" --root "$PAGED" --pc-library "$OUT/pc_test.so" \
+  --pc-config "$OUT/model/config.json" --text '你是谁？' --limit 12
 python "$EXPORT/replay_qwen35_x90.py" --root "$PAGED" --pc-library "$OUT/pc_test.so" \
   --pc-config "$OUT/model/config.json" --limit 24
 python "$EXPORT/replay_qwen35_x90.py" --root "$PAGED" --pc-library "$OUT/pc_test.so" \
@@ -64,7 +81,7 @@ Set `PC_TEST_REJECT=p0a,v0a` for single-row prefill without MTP. Rejecting `p0a,
 
 ## X90 resident v4
 
-The default MTP session constructs `p0a` before loading embeddings. A null executor can trigger an original buffer retry with [HiAI NPU-only settings](https://developer.huawei.com/consumer/en/doc/harmonyos-references/cannkit-hiai-options-8h/) and then an alternate OMC. The [HiAI helper](https://developer.huawei.com/consumer/en/doc/harmonyos-references/cannkit-hiai-helper-8h/) provides the version and optional compatibility evidence. Successful probes remain resident under the scheduler's cache keys. A preflight success proves executor and tensor setup. Look for `level=run_ok` after the first RunSync and output copy, then `done rows=` for the request.
+The v4 MTP session constructs `p0a` before loading embeddings. A null executor can trigger an original buffer retry with [HiAI NPU-only settings](https://developer.huawei.com/consumer/en/doc/harmonyos-references/cannkit-hiai-options-8h/) and then an alternate OMC. The [HiAI helper](https://developer.huawei.com/consumer/en/doc/harmonyos-references/cannkit-hiai-helper-8h/) provides the version and optional compatibility evidence. Successful probes remain resident under the scheduler's cache keys. A preflight success proves executor and tensor setup. Look for `level=run_ok` after the first RunSync and output copy, then `done rows=` for the request.
 
 Use the original CANN export workspace for `PAGED`, the matching App model directory for `MODEL`, and the CANN 9.2 installation for `SDK`. Keep the original `build`, `manifest.json` and `model.onnx` for each graph. Use a new `REBUILT` directory. The two build directories must be separate.
 

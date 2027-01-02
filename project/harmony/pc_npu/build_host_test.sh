@@ -7,6 +7,7 @@ runtime="$repo/transformers/llm/export/kirin_llm_offline/runtime"
 sdk="$here/../inference_sdk"
 mkdir -p "$OUT"
 extra=()
+source "$here/prefix.sh"
 if [[ -n "${X90_W4A16_PATH:-}" ]]; then
     test -s "$X90_W4A16_PATH"
     extra+=(-DKIRIN_X90_W4A16)
